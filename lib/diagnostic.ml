@@ -84,7 +84,63 @@ type error =
       position: position;
     }
 
+  (* Lowering (lib/lower.ml). *)
+  | Unknown_name of {
+      name: string;
+      position: position;
+    }
+  | Defined_later of {
+      name: string;
+      position: position;
+    }
+  | Duplicate_name of {
+      name: string;
+      position: position;
+    }
+  | Duplicate_type of {
+      name: string;
+      position: position;
+    }
+  | Duplicate_field of {
+      name: string;
+      position: position;
+    }
+  | Duplicate_label of {
+      label: string;
+      position: position;
+    }
+  | Unknown_type of {
+      name: string;
+      position: position;
+    }
+  | Type_arity of {
+      name: string;
+      expected: int;
+      actual: int;
+      position: position;
+    }
+  | Invalid_union_member of {
+      position: position;
+    }
+  | Type_variable_reintroduced of {
+      name: string;
+      position: position;
+    }
+  | Some_outside_spec of {
+      position: position;
+    }
+  | Not_supported of {
+      feature: string;
+      position: position;
+    }
+
 exception Error of error
+
+type warning =
+  | Repeated_union_member of {
+      member: string;
+      position: position;
+    }
 
 let string_of_position = Position.to_string
 
@@ -202,4 +258,61 @@ let string_of_error = function
   | Missing_expression { keyword; position } ->
       Printf.sprintf "'%s' at %s needs an expression"
         keyword (string_of_position position)
+
+  | Unknown_name { name; position } ->
+      Printf.sprintf "Unknown name '%s' at %s"
+        name (string_of_position position)
+
+  | Defined_later { name; position } ->
+      Printf.sprintf
+        "'%s' at %s is defined later in the same struct: a binding that is not a lambda is visible only to later entries"
+        name (string_of_position position)
+
+  | Duplicate_name { name; position } ->
+      Printf.sprintf "'%s' at %s is already defined in the same scope"
+        name (string_of_position position)
+
+  | Duplicate_type { name; position } ->
+      Printf.sprintf "The type '%s' at %s is already defined in the same scope"
+        name (string_of_position position)
+
+  | Duplicate_field { name; position } ->
+      Printf.sprintf "The record type at %s has the field '%s' more than once"
+        (string_of_position position) name
+
+  | Duplicate_label { label; position } ->
+      Printf.sprintf "The label '%s at %s already has a branch in the same case"
+        label (string_of_position position)
+
+  | Unknown_type { name; position } ->
+      Printf.sprintf "Unknown type '%s' at %s"
+        name (string_of_position position)
+
+  | Type_arity { name; expected; actual; position } ->
+      Printf.sprintf "The type '%s' at %s takes %d argument%s, but is given %d"
+        name (string_of_position position) expected
+        (if expected = 1 then "" else "s") actual
+
+  | Invalid_union_member { position } ->
+      Printf.sprintf
+        "The union at %s has a member that is neither a label nor a record: a union may contain only labels and records"
+        (string_of_position position)
+
+  | Type_variable_reintroduced { name; position } ->
+      Printf.sprintf
+        "'?%s' at %s: the variable %s is already introduced, so later occurrences are written '%s'"
+        name (string_of_position position) name name
+
+  | Some_outside_spec { position } ->
+      Printf.sprintf "'some' at %s is available only in specs"
+        (string_of_position position)
+
+  | Not_supported { feature; position } ->
+      Printf.sprintf "%s, at %s, is not supported by the type checker yet"
+        feature (string_of_position position)
+
+let string_of_warning = function
+  | Repeated_union_member { member; position } ->
+      Printf.sprintf "The union at %s contains %s more than once"
+        (string_of_position position) member
 

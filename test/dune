@@ -24,3 +24,8 @@
  (name test_scheme)
  (modules test_scheme)
  (libraries duetto))
+
+(test
+ (name test_lower)
+ (modules test_lower)
+ (libraries duetto))

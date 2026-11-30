@@ -70,11 +70,57 @@ let row_var_name = function
   | 0 -> "R"
   | n -> "R" ^ string_of_int n
 
-(* Prints a type in Duetto's type syntax, so that a signature reads like
-   source (spec, section 12.5). A variable is written with "?" at its first
-   occurrence, as in (?X) -> X. A row variable that occurs once is written
-   "..", since nothing else refers to it. Lacks sets are not printed: the
-   surface syntax has no way to write them. *)
+(* Prints a type in Duetto's type syntax. [type_var x] gives the text of
+   one occurrence of the variable [x], and [row_var r] the text after ".."
+   for one occurrence of [r], such as "?R", "R", or "" for an anonymous
+   row. Both are called in the order the type is printed. *)
+let print ~type_var ~row_var root =
+  (* A buffer, not string concatenation: variables are named in the order
+     they are printed, and OCaml evaluates the operands of ^ right to left. *)
+  let buffer = Buffer.create 64 in
+  let add = Buffer.add_string buffer in
+  let add_list f items =
+    List.iteri (fun i item -> if i > 0 then add ", "; f item) items
+  in
+  let rec ty = function
+    | Num -> add "Num"
+    | String -> add "String"
+    | Never | Labels [] -> add "Never"
+    | Labels labels -> add (String.concat " | " (List.map (fun l -> "'" ^ l) labels))
+    | List t ->
+        add "[";
+        ty t;
+        add "]"
+    | Record ([], Closed) -> add "{}"
+    | Record (fields, row) ->
+        add "{ ";
+        add_list (fun (f, t) -> add f; add ": "; ty t) fields;
+        (match row with
+         | Closed -> ()
+         | Row_var r ->
+             if fields <> [] then add ", ";
+             add "..";
+             add (row_var r));
+        add " }"
+    (* A union member never needs parentheses: only labels form unions
+       here, and a function's result extends to the end of the type. *)
+    | Function (params, result) ->
+        add "(";
+        (match params with
+         | [Record ([], Closed)] -> ()
+         | _ -> add_list ty params);
+        add ") -> ";
+        ty result
+    | Var x -> add (type_var x)
+  in
+  ty root;
+  Buffer.contents buffer
+
+(* Prints a signature, so that it reads like source (spec, section 12.5). A
+   variable is written with "?" at its first occurrence, as in (?X) -> X. A
+   row variable that occurs once is written "..", since nothing else refers
+   to it. Lacks sets are not printed: the surface syntax has no way to write
+   them (formal core, section 9.2). *)
 let to_string { body; lacks = _ } =
   let row_occurrences = Hashtbl.create 8 in
   let rec count = function
@@ -102,43 +148,7 @@ let to_string { body; lacks = _ } =
         Hashtbl.add names id name;
         "?" ^ name
   in
-  (* A buffer, not string concatenation: names are given in the order they
-     are printed, and OCaml evaluates the operands of ^ right to left. *)
-  let buffer = Buffer.create 64 in
-  let add = Buffer.add_string buffer in
-  let add_list f items =
-    List.iteri (fun i item -> if i > 0 then add ", "; f item) items
-  in
-  let rec ty = function
-    | Num -> add "Num"
-    | String -> add "String"
-    | Never | Labels [] -> add "Never"
-    | Labels labels -> add (String.concat " | " (List.map (fun l -> "'" ^ l) labels))
-    | List t ->
-        add "[";
-        ty t;
-        add "]"
-    | Record ([], Closed) -> add "{}"
-    | Record (fields, row) ->
-        add "{ ";
-        add_list (fun (f, t) -> add f; add ": "; ty t) fields;
-        (match row with
-         | Closed -> ()
-         | Row_var r ->
-             if fields <> [] then add ", ";
-             add "..";
-             if Hashtbl.find row_occurrences r > 1 then add (name row_names row_var_name r));
-        add " }"
-    (* A union member never needs parentheses: only labels form unions
-       here, and a function's result extends to the end of the type. *)
-    | Function (params, result) ->
-        add "(";
-        (match params with
-         | [Record ([], Closed)] -> ()
-         | _ -> add_list ty params);
-        add ") -> ";
-        ty result
-    | Var x -> add (name type_names type_var_name x)
-  in
-  ty body;
-  Buffer.contents buffer
+  print body
+    ~type_var:(name type_names type_var_name)
+    ~row_var:(fun r ->
+      if Hashtbl.find row_occurrences r > 1 then name row_names row_var_name r else "")
