@@ -1,0 +1,182 @@
+# Invoices: a short tour of Duetto.
+#
+# Production code has no type annotations. Each public field (`name: value`)
+# gets its type, its signature, from the specs that use it, so a spec is
+# both a test and the declaration of a type. Locals (`name = value`) are
+# private, and their types are inferred.
+#
+# Numbers are exact rationals, so money needs no special type: 0.1 + 0.2
+# is exactly 0.3.
+
+# Public types. A type is a name that starts with an uppercase letter.
+Tier: 'regular | 'member | 'staff,
+Item: { name: String, price: Num, quantity: Num },
+
+# A private helper: no spec needed, and not exported.
+percent = p -> p / 100,
+
+# ---- Discounts --------------------------------------------------------
+
+# Labels such as 'member are values and types at once. A `case` must
+# handle every label that can reach it.
+discount_rate: tier -> case tier {
+  'regular -> 0,
+  'member -> percent(10),
+  'staff -> percent(25),
+},
+
+# One spec passes all three tiers, so the signature accepts all three:
+#   discount_rate : ('regular | 'member | 'staff) -> Num
+spec each tier has its discount rate {
+  ensure discount_rate('regular) == 0,
+  ensure discount_rate('member) == 0.1,
+  ensure discount_rate('staff) == 0.25,
+},
+
+# ---- Lines and totals -------------------------------------------------
+
+line_total: item -> item.price * item.quantity,
+
+# `some(T)` generates values of type T. The `..` says that any record with
+# a price and a quantity will do, so the signature is open:
+#   line_total : ({ price: Num, quantity: Num, .. }) -> Num
+spec a line costs its price times its quantity {
+  item = some({ price: Num, quantity: Num, .. }),
+  ensure line_total(item) == item.price * item.quantity,
+  ensure line_total({ name: "pen", price: 1.5, quantity: 4 }) == 6,
+},
+
+subtotal: items -> fold(items, 0, (sum, item) -> sum + line_total(item)),
+
+#   subtotal : ([{ name: String, price: Num, quantity: Num }]) -> Num
+spec the subtotal adds up every line {
+  items = [
+    { name: "pen", price: 1.5, quantity: 4 },
+    { name: "notebook", price: 3, quantity: 2 },
+  ],
+  ensure subtotal(items) == 12,
+  ensure subtotal([]) == 0,
+},
+
+# ---- Tax and shipping -------------------------------------------------
+
+tax: amount -> amount * percent(22),
+
+# Exact arithmetic: with floating point, the last line would fail.
+spec tax is 22 percent, exactly {
+  ensure tax(100) == 22,
+  ensure tax(0.1) + tax(0.2) == tax(0.3),
+},
+
+# There is no Bool type: `==` returns 'true or 'false.
+ships_free: tier -> tier == 'staff,
+
+# A predicate's spec must observe both 'true and 'false: a signature only
+# promises the labels that some spec has seen.
+spec only staff ship for free {
+  ensure ships_free('staff) == 'true,
+  ensure ships_free('member) == 'false,
+  ensure ships_free('regular) == 'false,
+},
+
+shipping: tier -> case ships_free(tier) {
+  'true -> 0,
+  'false -> 4.90,
+},
+
+spec shipping costs 4.90 unless it is free {
+  ensure shipping('regular) == 4.90,
+  ensure shipping('member) == 4.90,
+  ensure shipping('staff) == 0,
+},
+
+# ---- The invoice ------------------------------------------------------
+
+# A block: locals, then `<<` and the value of the whole block. The record
+# after `<<` uses punning: `{ net }` means `{ net: net }`.
+invoice: (items, tier) -> {
+  net = subtotal(items),
+  discount = net * discount_rate(tier),
+  taxable = net - discount,
+  vat = tax(taxable),
+  delivery = shipping(tier),
+  <<{ net, discount, vat, delivery, total: taxable + vat + delivery }
+},
+
+# A property, checked on generated items and tiers. Because this spec
+# passes every tier, and observes every field of the result, it fixes the
+# signature:
+#   invoice : ([Item], Tier) -> { net: Num, discount: Num, vat: Num,
+#                                 delivery: Num, total: Num }
+spec the total is what the customer pays {
+  items = some([Item]),
+  tier = some(Tier),
+  bill = invoice(items, tier),
+  ensure bill.total == bill.net - bill.discount + bill.vat + bill.delivery,
+},
+
+spec a member buys a pen and two notebooks {
+  items = [
+    { name: "pen", price: 1.5, quantity: 4 },
+    { name: "notebook", price: 3, quantity: 2 },
+  ],
+  ensure invoice(items, 'member) == {
+    net: 12, discount: 1.2, vat: 2.376, delivery: 4.90, total: 18.076,
+  },
+},
+
+heading: customer -> "Invoice for " ++ customer.name,
+
+spec the heading names the customer {
+  customer = some({ name: String, .. }),
+  ensure heading(customer) == "Invoice for " ++ customer.name,
+  ensure heading({ name: "Ada" }) == "Invoice for Ada",
+},
+
+# ---- Working with lists -----------------------------------------------
+
+names: items -> map(items, item -> item.name),
+
+# `..?R` names a row, so that both records share the same unknown fields
+# and fit in one list:
+#   names : ([{ name: String, .. }]) -> [String]
+spec names keep their order {
+  first = some({ name: String, ..?R }),
+  second = some({ name: String, ..R }),
+  ensure names([first, second]) == [first.name, second.name],
+},
+
+count_where: (xs, test) -> length(filter(xs, test)),
+
+# `?A` is a type variable: the spec holds for every type A, so the
+# signature is generic:
+#   count_where : ([?X], (X) -> 'true | 'false) -> Num
+spec counting works for elements of any type {
+  x = some(?A),
+  ensure count_where([x, x], v -> v == x) == 2,
+  ensure count_where([1, 2, 3], v -> v == 2) == 1,
+},
+
+# ---- Payments ---------------------------------------------------------
+
+# Recursion: an unpaid amount grows by 2% a month.
+overdue: (amount, months) -> case months == 0 {
+  'true -> amount,
+  'false -> overdue(amount * 1.02, months - 1),
+},
+
+spec an unpaid invoice grows by 2 percent a month {
+  ensure overdue(100, 0) == 100,
+  ensure overdue(100, 2) == 104.04,
+},
+
+# Splitting a bill in cents: `%` is the floored remainder.
+split: (cents, parts) -> {
+  each: (cents - cents % parts) / parts,
+  extra: cents % parts,
+},
+
+spec a bill splits into equal parts and a remainder {
+  ensure split(1000, 3) == { each: 333, extra: 1 },
+  ensure split(1000, 4) == { each: 250, extra: 0 },
+},

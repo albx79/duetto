@@ -25,7 +25,13 @@
  (modules test_scheme)
  (libraries duetto))
 
+; Every example must parse and lower without warnings; as for test_parser,
+; the files are passed as arguments.
 (test
  (name test_lower)
  (modules test_lower)
+ (deps
+  (glob_files ../examples/*.duetto))
+ (action
+  (run %{test} %{deps}))
  (libraries duetto))

@@ -124,6 +124,15 @@ Built-in operators such as `+`, `++` and `length` are constants with fixed types
 
 The arithmetic operators `+`, `-`, `*`, `/` and `%` all have type `(Num, Num) -> Num`, and unary minus has type `(Num) -> Num`. They are total: `Num` includes infinity and bottom, which division by zero produces, and `%` is the floored remainder (design draft, section 4.1). The core therefore needs no failure rule for arithmetic.
 
+Lists cannot be taken apart or built one element at a time (design draft, section 4.5), so the list primitives are in `Γ₀` too:
+
+```text
+length : ∀X. ([X]) -> Num
+fold   : ∀X Y. ([X], Y, (Y, X) -> Y) -> Y
+map    : ∀X Y. ([X], (X) -> Y) -> [Y]
+filter : ∀X. ([X], (X) -> {'true, 'false}) -> [X]
+```
+
 ### 2.3 Structs and specs
 
 ```text

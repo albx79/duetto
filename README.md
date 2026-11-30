@@ -37,11 +37,16 @@ extracts the signature `greet : ({ name: String, .. }) -> String`: it takes
 any record with a string `name` and returns a string. The spec's `ensure`s
 are then run as tests, with `some` generating the values.
 
+For a longer example, with specs and implementations side by side, see
+[`examples/invoice.duetto`](examples/invoice.duetto).
+
 ## Status
 
 The parser is complete for the syntax in the design draft. The evaluator in
 `bin/main.ml` is a toy that runs a few literal expressions, and will be
-replaced. The type checker is the next step; see the roadmap below.
+replaced. The type checker is in progress: signature types (`lib/scheme.ml`)
+and lowering to the formal core (`lib/lower.ml`) are done; see the roadmap
+below.
 
 ## Building and testing
 
@@ -71,14 +76,20 @@ Install [opam](https://opam.ocaml.org/doc/Install.html), then run the same
 
 ```sh
 dune build                        # build the library and the duetto executable
-dune test                         # run the lexer and parser tests
+dune test                         # run all the tests
 dune exec duetto < file.duetto    # parse a file and run the toy evaluator
 ```
 
-The tests are in `test/`: `test_lexer.ml` and `test_parser.ml` check tokens,
-syntax trees and error messages, and every file under `test/duetto/` must
-parse. `test/duetto/accepted-specs.duetto` holds the accepted cases of the
-formal core.
+The tests are in `test/`:
+
+- `test_lexer.ml` and `test_parser.ml` check tokens, syntax trees and error
+  messages, and every file under `test/duetto/` must parse.
+  `test/duetto/accepted-specs.duetto` holds the accepted cases of the formal
+  core.
+- `test_num.ml` checks the arithmetic of `Num`.
+- `test_scheme.ml` checks how signatures are printed.
+- `test_lower.ml` checks lowering to the formal core, and every file under
+  `examples/` must lower without errors or warnings.
 
 ### Editor support
 

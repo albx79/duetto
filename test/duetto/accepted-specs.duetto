@@ -31,9 +31,12 @@ spec A6 {
     ensure f('false) == 0,
 },
 
-spec A7 {
+spec A7 P {
     x = some(?A),
     ensure pick(x, x) == x,
+},
+
+spec A7 Q {
     y = some(?A),
     z = some(?B),
     ensure pick(y, z) == y,

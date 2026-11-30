@@ -36,12 +36,33 @@ let check_warnings name src expected =
 let not_supported feature position =
   Printf.sprintf "%s, at %s, is not supported by the type checker yet" feature position
 
+(* Files under examples/, passed as arguments by test/dune. *)
+let check_example path =
+  let ic = open_in_bin path in
+  let src = really_input_string ic (in_channel_length ic) in
+  close_in ic;
+  let lexbuf = Lexing.from_string src in
+  Lexing.set_filename lexbuf path;
+  match Duetto.Lower.file (Duetto.Parse.parse lexbuf) with
+  | (_, []) -> ()
+  | (_, warnings) ->
+      fail path "  expected no warnings\n  actual: %s"
+        (String.concat "; " (List.map Duetto.Diagnostic.string_of_warning warnings))
+  | exception Duetto.Diagnostic.Error e ->
+      fail path "  expected success\n  actual error: %s" (Duetto.Diagnostic.string_of_error e)
+
 let () =
+  let examples = Array.to_list Sys.argv |> List.tl |> List.sort compare in
+  if examples = [] then fail "examples" "  no example files were passed";
+  List.iter check_example examples;
+
   (* Operators become calls of built-ins (formal core, section 2.2). *)
   check "arithmetic" "x = 1 + 2 * 3" "x#0 = %+(1, %*(2, 3))";
   check "unary minus" "a = 1, x = -a" "a#0 = 1,\nx#1 = %neg(a#0)";
   check "concatenation" "s = \"a\" ++ \"b\"" "s#0 = %++(\"a\", \"b\")";
   check "length is a built-in" "n = length([1, 2])" "n#0 = %length([1, 2])";
+  check "list built-ins" "xs = [1], ys = map(filter(xs, x -> x == 1), x -> x), n = fold(ys, 0, (a, x) -> a + x)"
+    "xs#0 = [1],\nys#1 = %map(%filter(xs#0, (x#3) -> x#3 == 1), (x#4) -> x#4),\nn#2 = %fold(ys#1, 0, (a#5, x#6) -> %+(a#5, x#6))";
   check "a local shadows a built-in" "length = 3, n = length" "length#0 = 3,\nn#1 = length#0";
 
   (* Fields of the file are typed by signatures; everything else is a
