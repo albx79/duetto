@@ -35,6 +35,11 @@
  (modules test_unify)
  (libraries duetto))
 
+(test
+ (name test_infer)
+ (modules test_infer)
+ (libraries duetto))
+
 ; Every example must parse and lower without warnings; as for test_parser,
 ; the files are passed as arguments.
 (test

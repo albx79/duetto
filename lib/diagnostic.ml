@@ -134,6 +134,27 @@ type error =
       position: position;
     }
 
+  (* Type inference (lib/infer.ml). Types are printed with shared variable
+     names. *)
+  | Type_mismatch of {
+      actual: string;
+      expected: string;
+      detail: string option;
+      position: position;
+    }
+  | Infinite_type of {
+      position: position;
+    }
+  | Not_a_function of {
+      actual: string;
+      position: position;
+    }
+  | Wrong_arity of {
+      expected: int;
+      actual: int;
+      position: position;
+    }
+
 exception Error of error
 
 type warning =
@@ -310,6 +331,24 @@ let string_of_error = function
   | Not_supported { feature; position } ->
       Printf.sprintf "%s, at %s, is not supported by the type checker yet"
         feature (string_of_position position)
+
+  | Type_mismatch { actual; expected; detail; position } ->
+      Printf.sprintf "The expression at %s has type %s, but %s is expected%s"
+        (string_of_position position) actual expected
+        (match detail with Some d -> ": " ^ d | None -> "")
+
+  | Infinite_type { position } ->
+      Printf.sprintf "The expression at %s would have a type that contains itself"
+        (string_of_position position)
+
+  | Not_a_function { actual; position } ->
+      Printf.sprintf "The expression at %s has type %s, which is not a function, so it cannot be called"
+        (string_of_position position) actual
+
+  | Wrong_arity { expected; actual; position } ->
+      Printf.sprintf "The function at %s takes %d argument%s, but is given %d"
+        (string_of_position position) expected
+        (if expected = 1 then "" else "s") actual
 
 let string_of_warning = function
   | Repeated_union_member { member; position } ->

@@ -116,12 +116,15 @@ let print ~type_var ~row_var root =
   ty root;
   Buffer.contents buffer
 
-(* Prints a signature, so that it reads like source (spec, section 12.5). A
-   variable is written with "?" at its first occurrence, as in (?X) -> X. A
-   row variable that occurs once is written "..", since nothing else refers
-   to it. Lacks sets are not printed: the surface syntax has no way to write
-   them (formal core, section 9.2). *)
-let to_string { body; lacks = _ } =
+(* Prints signatures, so that they read like source (spec, section 12.5).
+   A variable is written with "?" at its first occurrence, as in
+   (?X) -> X. A row variable that occurs once is written "..", since
+   nothing else refers to it. Lacks sets are not printed: the surface
+   syntax has no way to write them (formal core, section 9.2).
+
+   The types share one naming, so that an error message can show an
+   expected and an actual type in which ?X is the same variable. *)
+let to_strings schemes =
   let row_occurrences = Hashtbl.create 8 in
   let rec count = function
     | Num | String | Never | Labels _ | Var _ -> ()
@@ -137,7 +140,7 @@ let to_string { body; lacks = _ } =
         List.iter count params;
         count result
   in
-  count body;
+  List.iter (fun s -> count s.body) schemes;
   let type_names = Hashtbl.create 8 in
   let row_names = Hashtbl.create 8 in
   let name names make id =
@@ -148,7 +151,12 @@ let to_string { body; lacks = _ } =
         Hashtbl.add names id name;
         "?" ^ name
   in
-  print body
-    ~type_var:(name type_names type_var_name)
-    ~row_var:(fun r ->
-      if Hashtbl.find row_occurrences r > 1 then name row_names row_var_name r else "")
+  List.map
+    (fun s ->
+      print s.body
+        ~type_var:(name type_names type_var_name)
+        ~row_var:(fun r ->
+          if Hashtbl.find row_occurrences r > 1 then name row_names row_var_name r else ""))
+    schemes
+
+let to_string scheme = List.hd (to_strings [ scheme ])
