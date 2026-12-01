@@ -1,6 +1,6 @@
 (* Unification of inference types (formal core, section 3.3): making two
-   types equal by binding flexible variables. Records and rows come with
-   step 3c, and label sets with step 4.
+   types equal by binding flexible variables. Label sets come with step 4,
+   and rigid variables with step 5.
 
    Unification is eager: each equation is solved when typing meets it, so
    a failure is reported where it is found. A failure leaves the bindings
@@ -13,11 +13,19 @@ type failure =
   (* The types differ at these subterms: the expected one, then the actual
      one. *)
   | Clash of ty * ty
-  (* Binding the variable to the type would make it contain itself, as in
+  (* Binding a variable would make this type contain itself, as in
      x -> x(x). *)
-  | Infinite of tvar * ty
+  | Infinite of ty
   (* Functions with different numbers of parameters: expected, actual. *)
   | Arity of int * int
+  (* The expected record has this field, and the actual one does not and
+     cannot get it. *)
+  | Missing_field of string
+  (* The actual record has this field, and the expected one cannot. *)
+  | Extra_field of string
+  (* A row would get a field it lacks, so the field would appear twice in
+     a record (the lacks invariant). *)
+  | Duplicate_field of string
 
 exception Error of failure
 
@@ -25,32 +33,65 @@ let fail f = raise (Error f)
 
 exception Occurs
 
-(* Before [v] is bound to [t]: [t] must not contain [v], and every variable
-   in [t] that is deeper than [v] moves up to [v]'s level. Otherwise a
-   variable that is now reachable from [v] could be generalized at a
-   binding where [v] cannot. *)
-let rec occurs_adjust v t =
+type target =
+  | Type_target of tvar
+  | Row_target of rvar
+
+(* Before a variable is bound to a type, or a row to more fields: the
+   binding must not contain the variable itself, and every variable in it
+   that is deeper than [level], the bound variable's, moves up to [level].
+   Otherwise a variable that is now reachable from the bound one could be
+   generalized at a binding where the bound one cannot. *)
+let rec occurs_adjust target level t =
   match repr t with
   | Num | String -> ()
-  | List t -> occurs_adjust v t
+  | List t -> occurs_adjust target level t
   | Function (params, result) ->
-      List.iter (occurs_adjust v) params;
-      occurs_adjust v result
+      List.iter (occurs_adjust target level) params;
+      occurs_adjust target level result
   | Record (fields, row) ->
       let fields, row = record_fields fields row in
-      List.iter (fun (_, t) -> occurs_adjust v t) fields;
-      (match row with
-       | Closed -> ()
-       | Row_var r -> if r.row_level > v.level then r.row_level <- v.level)
+      List.iter (fun (_, t) -> occurs_adjust target level t) fields;
+      occurs_adjust_row target level row
   | Var u ->
-      if u == v then raise Occurs;
-      if u.level > v.level then u.level <- v.level
+      (match target with
+       | Type_target v when u == v -> raise Occurs
+       | _ -> ());
+      if u.level > level then u.level <- level
+
+and occurs_adjust_row target level = function
+  | Closed -> ()
+  | Row_var r ->
+      (match target with
+       | Row_target rv when r == rv -> raise Occurs
+       | _ -> ());
+      if r.row_level > level then r.row_level <- level
 
 let bind v t =
   if v.level = generic_level then
     invalid_arg "Unify.bind: a generalized variable must be instantiated first";
-  (try occurs_adjust v t with Occurs -> fail (Infinite (v, t)));
+  (try occurs_adjust (Type_target v) v.level t with Occurs -> fail (Infinite t));
   v.link <- Some t
+
+let field_names fields = Names.of_list (List.map fst fields)
+
+(* Binds the row [rv] to [fields] and the row [rest]. [rv] must not lack
+   any of the fields. [rest] then lacks everything [rv] lacked, and the new
+   fields too, which is what putting them in front of it means: an
+   unbound row has no fields yet, so this needs no check. Lacks sets are
+   combined, never overwritten (formal core, section 3.3). *)
+let bind_row rv fields rest =
+  if rv.row_level = generic_level then
+    invalid_arg "Unify.bind_row: a generalized row must be instantiated first";
+  List.iter (fun (f, _) -> if Names.mem f rv.lacks then fail (Duplicate_field f)) fields;
+  (match rest with
+   | Closed -> ()
+   | Row_var r -> r.lacks <- Names.union r.lacks (Names.union rv.lacks (field_names fields)));
+  (try
+     List.iter (fun (_, t) -> occurs_adjust (Row_target rv) rv.row_level t) fields;
+     occurs_adjust_row (Row_target rv) rv.row_level rest
+   with Occurs -> fail (Infinite (Record (fields, rest))));
+  rv.row_link <- Some (fields, rest)
 
 (* Makes [expected] and [actual] equal. The order only matters for the
    failure reported. *)
@@ -67,5 +108,50 @@ let rec unify expected actual =
       if ne <> na then fail (Arity (ne, na));
       List.iter2 unify pe pa;
       unify re ra
-  | Record _, Record _ -> invalid_arg "Unify.unify: records come with step 3c"
+  | Record (fe, re), Record (fa, ra) -> unify_records (record_fields fe re) (record_fields fa ra)
   | _ -> fail (Clash (expected, actual))
+
+(* Records unify field by field, with row tails absorbing missing fields
+   (formal core, section 3.3). The rows are settled first, then the common
+   fields are unified. *)
+and unify_records (fe, re) (fa, ra) =
+  let only_e = List.filter (fun (f, _) -> not (List.mem_assoc f fa)) fe in
+  let only_a = List.filter (fun (f, _) -> not (List.mem_assoc f fe)) fa in
+  let missing () =
+    match only_e, only_a with
+    | (f, _) :: _, _ -> fail (Missing_field f)
+    | [], (f, _) :: _ -> fail (Extra_field f)
+    | [], [] -> ()
+  in
+  (match re, ra with
+   (* Exact records, or the same tail: the fields must be the same. *)
+   | Closed, Closed -> missing ()
+   | Row_var r, Row_var r' when r == r' -> missing ()
+   (* A row absorbs the fields the other side has and it lacks; a closed
+      row absorbs nothing. *)
+   | Row_var r, Closed ->
+       (match only_e with
+        | (f, _) :: _ -> fail (Missing_field f)
+        | [] -> bind_row r only_a Closed)
+   | Closed, Row_var r ->
+       (match only_a with
+        | (f, _) :: _ -> fail (Extra_field f)
+        | [] -> bind_row r only_e Closed)
+   | Row_var r, Row_var r' ->
+       (match only_e, only_a with
+        | [], _ -> bind_row r only_a ra
+        | _, [] -> bind_row r' only_e re
+        | _ ->
+            (* Each side gets the other's fields, and both end with one new
+               row. Its lacks set is built by the two bindings. *)
+            let rest =
+              fresh_row ~level:(min r.row_level r'.row_level) ~lacks:Names.empty
+            in
+            bind_row r only_a rest;
+            bind_row r' only_e rest));
+  List.iter
+    (fun (f, te) ->
+      match List.assoc_opt f fa with
+      | Some ta -> unify te ta
+      | None -> ())
+    fe

@@ -16,8 +16,11 @@ let tvar_of t =
 
 let describe = function
   | U.Clash (e, a) -> Printf.sprintf "clash: %s vs %s" (to_string e) (to_string a)
-  | U.Infinite (_, t) -> Printf.sprintf "infinite: %s" (to_string t)
+  | U.Infinite t -> Printf.sprintf "infinite: %s" (to_string t)
   | U.Arity (e, a) -> Printf.sprintf "arity: %d vs %d" e a
+  | U.Missing_field f -> "missing field: " ^ f
+  | U.Extra_field f -> "extra field: " ^ f
+  | U.Duplicate_field f -> "duplicate field: " ^ f
 
 (* [unify e a] must succeed, after which each type in [after] must print
    as given. *)
@@ -101,5 +104,111 @@ let () =
    | () -> fail "a generalized variable is not bound" "  it was bound"
    | exception Invalid_argument _ -> ()
    | exception U.Error _ -> fail "a generalized variable is not bound" "  unification failed instead");
+
+  (* ---- Records and rows (formal core, section 3.3) ---- *)
+  let row ?(level = 0) lacks = fresh_row ~level ~lacks:(Names.of_list lacks) in
+  let rvar_of = function
+    | Row_var r -> r
+    | Closed -> invalid_arg "rvar_of"
+  in
+  let check_lacks name r expected =
+    let actual = Names.elements (rvar_of r).lacks in
+    if actual <> expected then
+      fail name "  expected lacks: %s\n  actual lacks:   %s" (String.concat "," expected)
+        (String.concat "," actual)
+  in
+  (* The row a record finally ends with, through any bound rows. *)
+  let tail r = snd (record_fields [] r) in
+  let unit = Record ([], Closed) in
+
+  (* Exact records: the same fields, in any order. *)
+  check "exact records" (Record ([ ("a", Num); ("b", String) ], Closed))
+    (Record ([ ("b", String); ("a", Num) ], Closed)) [];
+  let x = var () in
+  check "field types are unified" (Record ([ ("a", x) ], Closed)) (Record ([ ("a", Num) ], Closed))
+    [ (x, "Num") ];
+  check_failure "a field the actual record lacks" (Record ([ ("a", Num); ("b", Num) ], Closed))
+    (Record ([ ("a", Num) ], Closed)) "missing field: b";
+  check_failure "a field the expected record lacks" (Record ([ ("a", Num) ], Closed))
+    (Record ([ ("a", Num); ("b", Num) ], Closed)) "extra field: b";
+  check_failure "a field type that differs" (Record ([ ("a", Num) ], Closed))
+    (Record ([ ("a", String) ], Closed)) "clash: Num vs String";
+  check "zero arguments" (fn [unit] Num) (fn [unit] Num) [];
+  check_failure "records do not unify with other types" unit Num "clash: {} vs Num";
+
+  (* An open row absorbs the fields it is missing. *)
+  let r = row [ "a" ] in
+  let open_r = Record ([ ("a", Num) ], r) in
+  check "an open record absorbs fields" open_r (Record ([ ("a", Num); ("b", String) ], Closed))
+    [ (open_r, "{ a: Num, b: String }") ];
+  let r = row [ "a"; "b" ] in
+  check_failure "an exact record supplies no fields"
+    (Record ([ ("a", Num); ("b", Num) ], r)) (Record ([ ("a", Num) ], Closed)) "missing field: b";
+  let r = row [ "b" ] in
+  check_failure "an exact record absorbs no fields" (Record ([ ("a", Num) ], Closed))
+    (Record ([ ("b", Num) ], r)) "extra field: b";
+  let r = row [ "a" ] in
+  check "an open record closes" (Record ([ ("a", Num) ], r)) (Record ([ ("a", Num) ], Closed))
+    [ (Record ([], r), "{}") ];
+
+  (* Two open rows. *)
+  let r1 = row [ "a" ] and r2 = row [ "a"; "b" ] in
+  let small = Record ([ ("a", Num) ], r1) and big = Record ([ ("a", Num); ("b", String) ], r2) in
+  check "one open record extends another" small big
+    [ (fn [small] big, "({ a: Num, b: String, ..?R }) -> { a: Num, b: String, ..R }") ];
+  (* Regression: the tail already lacks the fields put in front of it,
+     which is not a duplicate (formal core, section 3.3). *)
+  check_lacks "the tail keeps its lacks set" r2 [ "a"; "b" ];
+
+  let r1 = row [ "a" ] and r2 = row [ "b" ] in
+  let left = Record ([ ("a", Num) ], r1) and right = Record ([ ("b", String) ], r2) in
+  check "two open records share a new tail" left right
+    [ (fn [left] right, "({ a: Num, b: String, ..?R }) -> { b: String, a: Num, ..R }") ];
+  check_lacks "the new tail lacks both sides' fields" (tail r1) [ "a"; "b" ];
+
+  let r = row [ "a" ] in
+  check "the same row" (Record ([ ("a", Num) ], r)) (Record ([ ("a", Num) ], r)) [];
+  let r = row [ "a"; "b" ] in
+  check_failure "the same row with different fields" (Record ([ ("a", Num) ], r))
+    (Record ([ ("b", Num) ], r)) "missing field: a";
+
+  (* Merging two rows combines their lacks sets. *)
+  let r1 = row [ "a"; "z" ] and r2 = row [ "a" ] in
+  U.unify (Record ([ ("a", Num) ], r1)) (Record ([ ("a", Num) ], r2));
+  check_lacks "merging combines lacks sets" (tail r1) [ "a"; "z" ];
+  check_failure "so the merged row cannot get a field either side lacked" (Record ([], r2))
+    (Record ([ ("z", Num) ], row [ "z" ])) "duplicate field: z";
+
+  (* The example at the end of formal core section 3.3: v has type
+     { a: Num | ρ }, g has type ({ a: Num | R }) -> { | R }, and projecting
+     a from g(v) would give v a second field a. *)
+  let rho = row [ "a" ] in
+  let v = Record ([ ("a", Num) ], rho) in
+  let r_instance = row [ "a" ] in
+  let result = var () in
+  U.unify (fn [Record ([ ("a", Num) ], r_instance)] (Record ([], r_instance))) (fn [v] result);
+  let projected = var () in
+  check_failure "projecting a field the row lacks" result
+    (Record ([ ("a", projected) ], row [ "a" ])) "duplicate field: a";
+
+  (* Occurs check and levels for rows. *)
+  let r = row [] in
+  check_failure "a row that would contain itself" (Record ([], r))
+    (Record ([ ("a", Record ([], r)) ], Closed)) "infinite: { a: { .. } }";
+  let r = row ~level:1 [] and deep = var ~level:5 () in
+  U.unify (Record ([], r)) (Record ([ ("a", deep) ], Closed));
+  if (tvar_of deep).level <> 1 then
+    fail "binding a row lowers the levels inside" "  level %d" (tvar_of deep).level;
+  let r1 = row ~level:1 [ "a" ] and r2 = row ~level:5 [ "b" ] in
+  U.unify (Record ([ ("a", Num) ], r1)) (Record ([ ("b", Num) ], r2));
+  (match tail r2 with
+   | Row_var t when t.row_level = 1 -> ()
+   | _ -> fail "a new tail takes the shallower level" "  wrong level");
+
+  let generic = row ~level:generic_level [] in
+  (match U.unify (Record ([], generic)) unit with
+   | () -> fail "a generalized row is not bound" "  it was bound"
+   | exception Invalid_argument _ -> ()
+   | exception U.Error _ -> fail "a generalized row is not bound" "  unification failed instead");
 
   if !failures > 0 then exit 1 else print_endline "unify tests passed"

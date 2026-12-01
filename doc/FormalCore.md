@@ -286,9 +286,9 @@ The third rule also applies symmetrically, with the sides swapped. Any other com
 **The lacks invariant.** Field names in a record type are always distinct, including fields that a row variable may later expand into. Every row variable carries a **lacks set** `Λ(ρ)`, the field names it must not contain, and unification maintains it:
 
 - A row tail introduced next to fields `F` lacks them: in `{ F | ρ }`, `fields(F) ⊆ Λ(ρ)`. This holds for fresh rows from `[Proj]`, for rigid rows from `..` and `..?R` in specs, and for generalization variables in schemes.
-- **Binding to an extension**, `ρ := { F | r1 }`, checks the fields against **both** rows and then **combines** their lacks sets, never overwriting either:
+- **Binding to an extension**, `ρ := { F | r1 }`, checks the fields against `ρ`, then **combines** the lacks sets, never overwriting either:
   - `fields(F) ∩ Λ(ρ) = ∅`, since `ρ` may not contain those fields;
-  - if `r1` is a flexible `ρ1`, also `fields(F) ∩ Λ(ρ1) = ∅`, and then `Λ(ρ1) := Λ(ρ1) ∪ Λ(ρ) ∪ fields(F)`;
+  - if `r1` is a flexible `ρ1`, then `Λ(ρ1) := Λ(ρ1) ∪ Λ(ρ) ∪ fields(F)`. This needs no check: `ρ1` is unbound, so it has no fields yet, and putting `F` in front of it is exactly what makes it lack them. In particular, `ρ1` usually lacks `F` already, as in `{ F | ρ } ~ { F, G | ρ1 }`, where `ρ := { G | ρ1 }`;
   - if `r1` is rigid, `ρ̂` or a rigid instance of `R`, its lacks set cannot grow, so `Λ(ρ) ∪ fields(F) ⊆ Λ(ρ̂)` is required instead;
   - if `r1` is `∅`, nothing more is needed.
 - **Merging rows**, `ρ := r'`: if `r'` is a flexible `ρ'`, then `Λ(ρ') := Λ(ρ') ∪ Λ(ρ)`; if `r'` is rigid, `Λ(ρ) ⊆ Λ(r')` is required.
