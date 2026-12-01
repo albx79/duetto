@@ -25,6 +25,16 @@
  (modules test_scheme)
  (libraries duetto))
 
+(test
+ (name test_ty)
+ (modules test_ty)
+ (libraries duetto))
+
+(test
+ (name test_unify)
+ (modules test_unify)
+ (libraries duetto))
+
 ; Every example must parse and lower without warnings; as for test_parser,
 ; the files are passed as arguments.
 (test
