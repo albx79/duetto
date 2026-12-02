@@ -71,7 +71,7 @@ let instantiate level (s : Scheme.t) =
    sets will never be generalized (formal core, section 3.2). *)
 let rec generalize level t =
   match repr t with
-  | Num | String -> ()
+  | Num | String | Never | Labels _ -> ()
   | List t -> generalize level t
   | Function (params, result) ->
       List.iter (generalize level) params;
@@ -90,7 +90,7 @@ let instantiate_local level t =
   let types = Hashtbl.create 8 and rows = Hashtbl.create 8 in
   let rec copy t =
     match repr t with
-    | (Num | String) as t -> t
+    | (Num | String | Never | Labels _) as t -> t
     | List t -> List (copy t)
     | Record (fields, row) ->
         let fields, row = record_fields fields row in

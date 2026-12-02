@@ -44,7 +44,7 @@ type target =
    generalized at a binding where the bound one cannot. *)
 let rec occurs_adjust target level t =
   match repr t with
-  | Num | String -> ()
+  | Num | String | Never | Labels _ -> ()
   | List t -> occurs_adjust target level t
   | Function (params, result) ->
       List.iter (occurs_adjust target level) params;
@@ -101,7 +101,8 @@ let rec unify expected actual =
   | Var v, Var u when v == u -> ()
   | Var v, _ -> bind v actual
   | _, Var u -> bind u expected
-  | Num, Num | String, String -> ()
+  | Num, Num | String, String | Never, Never -> ()
+  | Labels _, Labels _ -> invalid_arg "Unify.unify: label sets come with step 4b"
   | List e, List a -> unify e a
   | Function (pe, re), Function (pa, ra) ->
       let ne = List.length pe and na = List.length pa in

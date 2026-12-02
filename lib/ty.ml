@@ -2,13 +2,19 @@
    they are mutable: unification binds a variable by setting its link, and
    every type that contains the variable sees the binding.
 
-   Label sets and Never come with step 4, and rigid variables with step 5. *)
+   Rigid variables come with step 5. *)
 
 module Names = Set.Make (String)
 
 type ty =
   | Num
   | String
+  (* The type with no values. After freshening, it only remains at
+     negative positions (formal core, section 3.2). *)
+  | Never
+  (* A label set. Concrete sets never appear here: copying a signature
+     replaces each with a fresh variable (formal core, section 3.2). *)
+  | Labels of lvar
   | List of ty
   (* Fields have distinct names, and no field also appears in the row:
      the lacks invariant (formal core, section 3.3). *)
@@ -41,6 +47,23 @@ and rvar = {
   mutable row_link : ((string * ty) list * row) option;
 }
 
+(* A label-set variable (formal core, section 3.2). It is never
+   generalized, so it has no level. Both bounds remember where they come
+   from, so that a label that reaches a case which does not handle it can
+   be reported with both positions. *)
+and lvar = {
+  label_id : int;
+  (* The lower bound: labels that may flow here, each with where it first
+     came from, in the order they arrived. *)
+  mutable lower : (string * Position.t) list;
+  (* The upper bound is the intersection of these sets: the labels each
+     case, or signature, handles, with its position. No sets means any
+     label. *)
+  mutable upper : (string list * Position.t) list;
+  (* Set when the variable is merged with another. *)
+  mutable label_link : lvar option;
+}
+
 (* Higher than any level reached by nesting, so a generalized variable is
    never mistaken for one of the binding being typed. *)
 let generic_level = max_int
@@ -56,6 +79,27 @@ let fresh_var ~level = Var { id = fresh_id (); level; link = None }
 
 let fresh_row ~level ~lacks =
   Row_var { row_id = fresh_id (); row_level = level; lacks; row_link = None }
+
+let fresh_labels ?(lower = []) ?(upper = []) () =
+  Labels { label_id = fresh_id (); lower; upper; label_link = None }
+
+(* Follows a label-set variable's merges to the one that stands for it. *)
+let rec label_repr l =
+  match l.label_link with
+  | None -> l
+  | Some l' ->
+      let l'' = label_repr l' in
+      if l'' != l' then l.label_link <- Some l'';
+      l''
+
+let lower_bound l = List.map fst (label_repr l).lower
+
+(* None means any label. *)
+let upper_bound l =
+  match (label_repr l).upper with
+  | [] -> None
+  | (first, _) :: rest ->
+      Some (List.filter (fun label -> List.for_all (fun (set, _) -> List.mem label set) rest) first)
 
 (* Follows the links of a type variable to the type it stands for. Long
    chains are shortened, so that later calls are fast. *)
@@ -76,13 +120,25 @@ let rec record_fields fields row =
 
 (* Converts to a signature type, to print it. Unbound variables become
    generalization variables, numbered by their ids, so two occurrences of
-   one variable print as the same name. *)
+   one variable print as the same name.
+
+   A label-set variable prints as its lower bound, the labels that may be
+   there. If nothing flows into it yet, it prints as its upper bound, the
+   labels that are handled, so that the scrutinee of a case on 'a and 'b
+   reads as 'a | 'b; and if that is unbounded too, as a variable. *)
 let to_scheme t =
   let lacks = Hashtbl.create 8 in
   let rec convert t =
     match repr t with
     | Num -> Scheme.Num
     | String -> Scheme.String
+    | Never -> Scheme.Never
+    | Labels l ->
+        let l = label_repr l in
+        (match lower_bound l, upper_bound l with
+         | (_ :: _ as lower), _ -> Scheme.Labels lower
+         | [], Some upper -> Scheme.Labels upper
+         | [], None -> Scheme.Var l.label_id)
     | List t -> Scheme.List (convert t)
     | Record (fields, row) ->
         let fields, row = record_fields fields row in
