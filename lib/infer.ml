@@ -1,5 +1,5 @@
-(* Type inference for expressions (formal core, section 3.1). Structs and
-   generalization come with step 3e, and labels, == and case with step 4.
+(* Type inference for expressions and structs (formal core, sections 3.1
+   and 4). Labels, == and case come with step 4.
 
    Each rule creates fresh variables and unifies at once. A failure is
    reported at the expression being checked, with the types as they were
@@ -8,12 +8,14 @@
 
 open Ty
 module Int_map = Map.Make (Int)
+module Int_set = Set.Make (Int)
 
 type env = {
   (* The level of the binding being typed: variables created now get it,
-     and generalization (3e) quantifies those deeper than its own. *)
+     and generalization quantifies those deeper than the level outside. *)
   level : int;
-  (* The types of bindings in scope, by id. *)
+  (* The types of bindings in scope, by id. A generalized local's type has
+     variables at [generic_level], which each use copies. *)
   vars : ty Int_map.t;
   (* The signatures of the file's fields, by id (step 7). *)
   fields : (int, Scheme.t) Hashtbl.t;
@@ -63,6 +65,133 @@ let instantiate level (s : Scheme.t) =
   in
   copy s.body
 
+(* Marks the variables deeper than [level] as generalized. Only variables
+   created while typing the binding are that deep: anything reachable from
+   an outer binding has been moved up to its level by unification. Label
+   sets will never be generalized (formal core, section 3.2). *)
+let rec generalize level t =
+  match repr t with
+  | Num | String -> ()
+  | List t -> generalize level t
+  | Function (params, result) ->
+      List.iter (generalize level) params;
+      generalize level result
+  | Record (fields, row) ->
+      let fields, row = record_fields fields row in
+      List.iter (fun (_, t) -> generalize level t) fields;
+      (match row with
+       | Row_var r when r.row_level > level -> r.row_level <- generic_level
+       | _ -> ())
+  | Var v -> if v.level > level then v.level <- generic_level
+
+(* A fresh copy of a local's type: its generalized variables become fresh
+   ones at [level], and everything else is shared. *)
+let instantiate_local level t =
+  let types = Hashtbl.create 8 and rows = Hashtbl.create 8 in
+  let rec copy t =
+    match repr t with
+    | (Num | String) as t -> t
+    | List t -> List (copy t)
+    | Record (fields, row) ->
+        let fields, row = record_fields fields row in
+        let fields = List.map (fun (f, t) -> (f, copy t)) fields in
+        Record (fields, copy_row row)
+    | Function (params, result) ->
+        let params = List.map copy params in
+        Function (params, copy result)
+    | Var v when v.level = generic_level ->
+        (match Hashtbl.find_opt types v.id with
+         | Some t -> t
+         | None ->
+             let t = fresh_var ~level in
+             Hashtbl.add types v.id t;
+             t)
+    | Var _ as t -> t
+  and copy_row = function
+    | Row_var r when r.row_level = generic_level ->
+        (match Hashtbl.find_opt rows r.row_id with
+         | Some row -> row
+         | None ->
+             let row = fresh_row ~level ~lacks:r.lacks in
+             Hashtbl.add rows r.row_id row;
+             row)
+    | row -> row
+  in
+  copy t
+
+(* The ids of the bindings an expression mentions. Ids are unique in a
+   file, so bindings inside the expression need not be removed. *)
+let rec mentions acc (e : Core.expr) =
+  match e.node with
+  | Core.Var v -> Int_set.add v.id acc
+  | Core.Num _ | Core.String _ | Core.Label _ | Core.Field _ | Core.Builtin _ -> acc
+  | Core.List items -> List.fold_left mentions acc items
+  | Core.Proj (e, _) -> mentions acc e
+  | Core.Lambda (_, body) -> mentions acc body
+  | Core.Apply (f, args) -> List.fold_left mentions (mentions acc f) args
+  | Core.Eq (a, b) -> mentions (mentions acc a) b
+  | Core.Case (e, branches) ->
+      List.fold_left (fun acc (_, body) -> mentions acc body) (mentions acc e) branches
+  | Core.Struct { bindings; result } ->
+      let acc = List.fold_left (fun acc (b : Core.binding) -> mentions acc b.value) acc bindings in
+      Option.fold ~none:acc ~some:(mentions acc) result
+
+(* The strongly connected components of a struct's dependency graph, where
+   a binding depends on the bindings its value mentions (formal core,
+   section 4.2). Tarjan's algorithm emits a component after every
+   component it depends on, so the result is in typing order. Each
+   component keeps the source order of its bindings. *)
+let components (bindings : Core.binding list) =
+  let nodes = Array.of_list bindings in
+  let n = Array.length nodes in
+  let index_of_id = Hashtbl.create n in
+  Array.iteri (fun i (b : Core.binding) -> Hashtbl.add index_of_id b.var.id i) nodes;
+  let edges =
+    Array.map
+      (fun (b : Core.binding) ->
+        Int_set.fold
+          (fun id acc ->
+            match Hashtbl.find_opt index_of_id id with
+            | Some j -> j :: acc
+            | None -> acc)
+          (mentions Int_set.empty b.value) []
+        |> List.sort compare)
+      nodes
+  in
+  let index = Array.make n (-1) and lowlink = Array.make n 0 and on_stack = Array.make n false in
+  let stack = ref [] and counter = ref 0 and result = ref [] in
+  let rec visit v =
+    index.(v) <- !counter;
+    lowlink.(v) <- !counter;
+    incr counter;
+    stack := v :: !stack;
+    on_stack.(v) <- true;
+    List.iter
+      (fun w ->
+        if index.(w) < 0 then begin
+          visit w;
+          lowlink.(v) <- min lowlink.(v) lowlink.(w)
+        end
+        else if on_stack.(w) then lowlink.(v) <- min lowlink.(v) index.(w))
+      edges.(v);
+    if lowlink.(v) = index.(v) then begin
+      let rec pop acc =
+        match !stack with
+        | w :: rest ->
+            stack := rest;
+            on_stack.(w) <- false;
+            if w = v then w :: acc else pop (w :: acc)
+        | [] -> assert false
+      in
+      let component = List.sort compare (pop []) in
+      result := List.map (fun i -> nodes.(i)) component :: !result
+    end
+  in
+  for v = 0 to n - 1 do
+    if index.(v) < 0 then visit v
+  done;
+  List.rev !result
+
 (* The number of arguments a function takes, as written: a function from
    {} takes none. *)
 let written_arity params =
@@ -97,10 +226,10 @@ let rec infer env (e : Core.expr) : ty =
   | Core.String _ -> String
   | Core.Label _ | Core.Eq _ | Core.Case _ ->
       invalid_arg "Infer.infer: labels, == and case come with step 4"
-  | Core.Struct _ -> invalid_arg "Infer.infer: structs come with step 3e"
+  | Core.Struct s -> infer_struct env s
   | Core.Var v ->
       (match Int_map.find_opt v.id env.vars with
-       | Some t -> t
+       | Some t -> instantiate_local env.level t
        | None -> invalid_arg ("Infer.infer: unbound " ^ Core.var_to_string v))
   | Core.Field v ->
       (match Hashtbl.find_opt env.fields v.id with
@@ -163,3 +292,47 @@ and apply env (callee : Core.expr) callee_type args =
       unify_at callee.loc ~expected:(Function (arg_types, result)) ~actual:callee_type;
       result
   | _ -> error (Diagnostic.Not_a_function { actual = to_string callee_type; position = position callee.loc })
+
+(* A brace group (formal core, section 4.3): a block has the type of its
+   result, and a record has exactly its fields. *)
+and infer_struct env (s : Core.struct_) =
+  let env = infer_bindings env s.bindings in
+  match s.result with
+  | Some result -> infer env result
+  | None ->
+      let fields =
+        List.filter_map
+          (fun (b : Core.binding) ->
+            if b.is_field then Some (b.var.name, Int_map.find b.var.id env.vars) else None)
+          s.bindings
+      in
+      Record (fields, Closed)
+
+(* Types bindings in dependency order, one component at a time (formal
+   core, section 4.2). A component is typed one level deeper and then
+   generalized, unless it contains a field of a nested record: then it is
+   typed at the current level, so that nothing in it is ever generalized,
+   not even by a later sibling that mentions it. *)
+and infer_bindings env bindings =
+  List.fold_left
+    (fun env (component : Core.binding list) ->
+      let generalized = not (List.exists (fun (b : Core.binding) -> b.is_field) component) in
+      let inner = if generalized then { env with level = env.level + 1 } else env in
+      let types = List.map (fun _ -> fresh_var ~level:inner.level) component in
+      let add vars (b : Core.binding) t = Int_map.add b.var.id t vars in
+      let inner = { inner with vars = List.fold_left2 add inner.vars component types } in
+      List.iter2
+        (fun (b : Core.binding) t ->
+          let actual = infer inner b.value in
+          unify_at b.value.loc ~expected:t ~actual)
+        component types;
+      if generalized then List.iter (generalize env.level) types;
+      { env with vars = List.fold_left2 add env.vars component types })
+    env (components bindings)
+
+(* Infers the types of a file's locals. Fields have signatures, and are
+   checked against them in step 7. *)
+let file ?(fields = Hashtbl.create 8) (f : Core.file) =
+  let locals = List.filter (fun (b : Core.binding) -> not b.is_field) f.bindings in
+  let env = infer_bindings { (empty_env ()) with fields } locals in
+  List.map (fun (b : Core.binding) -> (b.var, Int_map.find b.var.id env.vars)) locals

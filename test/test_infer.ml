@@ -27,6 +27,27 @@ let check_error name src expected =
       let actual = Duetto.Diagnostic.string_of_error e in
       if actual <> expected then fail name "  expected error: %s\n  actual error:   %s" expected actual
 
+(* Infers the types of a file's locals, written "name: type" in source
+   order and separated by "; ". *)
+let infer_file src =
+  let core, _ = Duetto.Lower.file (Duetto.Parse.parse (Lexing.from_string src)) in
+  Duetto.Infer.file core
+  |> List.map (fun ((v : Duetto.Core.var), t) -> v.name ^ ": " ^ Duetto.Ty.to_string t)
+  |> String.concat "; "
+
+let check_file name src expected =
+  match infer_file src with
+  | actual -> if actual <> expected then fail name "  expected: %s\n  actual:   %s" expected actual
+  | exception Duetto.Diagnostic.Error e ->
+      fail name "  expected: %s\n  actual error: %s" expected (Duetto.Diagnostic.string_of_error e)
+
+let check_file_error name src expected =
+  match infer_file src with
+  | actual -> fail name "  expected error: %s\n  actual: %s" expected actual
+  | exception Duetto.Diagnostic.Error e ->
+      let actual = Duetto.Diagnostic.string_of_error e in
+      if actual <> expected then fail name "  expected error: %s\n  actual error:   %s" expected actual
+
 let () =
   check "number" "1" "Num";
   check "string" "\"a\"" "String";
@@ -76,5 +97,59 @@ let () =
     "The expression at :1:10 would have a type that contains itself";
   check_error "infinite type through a list" "x -> [x, [x]]"
     "The expression at :1:14 would have a type that contains itself";
+
+  (* ---- Structs (formal core, section 4) ---- *)
+  check "record" "{ b: 1, a: \"s\" }" "{ b: Num, a: String }";
+  check "empty record" "{}" "{}";
+  check "nested fields refer to each other" "{ a: 1, b: a }" "{ a: Num, b: Num }";
+  check "locals are not fields" "{ a = 1, b: a }" "{ b: Num }";
+  check "block" "{ a = 1, << a + 1 }" "Num";
+  check "block in a lambda" "x -> { y = x + 1, << [y] }" "(Num) -> [Num]";
+  check_error "two record shapes in one list" "[{ a: 1 }, { b: 2 }]"
+    "The expression at :1:16 has type { b: Num }, but { a: Num } is expected: the field 'a' is missing";
+  check_error "an exact record lacks a field" "f -> f({ a: 1, b: 2 }) + f({ a: 1 })"
+    "The expression at :1:32 has type { a: Num }, but { a: Num, b: Num } is expected: the field 'b' is missing";
+
+  (* Every local is generalized (formal core, sections 4.2 and 9.2). *)
+  check_file "a polymorphic local" "id = x -> x" "id: (?X) -> X";
+  check_file "used at two types" "id = x -> x, a = id(1), b = id(\"s\")"
+    "id: (?X) -> X; a: Num; b: String";
+  check_file "a computed local is generalized too"
+    "none = [], xs = [none, [1]], ys = [none, [\"s\"]]"
+    "none: [?X]; xs: [[Num]]; ys: [[String]]";
+  check_file "typed in dependency order, not source order" "a = id(1), id = x -> x"
+    "a: Num; id: (?X) -> X";
+  check_file "a generalized local in a block" "y = { id = x -> x, a = id(1), << id(\"s\") }"
+    "y: String";
+  check_file "a record local is generalized as a whole"
+    "r = { id: x -> x }, a = r.id(1), b = r.id(\"s\")"
+    "r: { id: (?X) -> X }; a: Num; b: String";
+  check_file "the shape of a call" "apply = (f, x) -> f(x), n = apply(x -> x + 1, 2)"
+    "apply: ((?X) -> ?Y, X) -> Y; n: Num";
+  check_file "an open record parameter" "get = r -> r.a, x = get({ a: 1, b: \"s\" })"
+    "get: ({ a: ?X, .. }) -> X; x: Num";
+  check_file_error "a zero-argument function given an argument" "f = () -> 1, x = f(1)"
+    "The expression at :1:20 has type Num, but {} is expected";
+
+  (* Recursion is monomorphic within a component. *)
+  check_file "mutual recursion" "f = x -> g(x), g = x -> f(x)"
+    "f: (?X) -> ?Y; g: (?X) -> ?Y";
+  check_file_error "no polymorphic recursion" "f = x -> { a = f(1), b = f(\"s\"), << x }"
+    "The expression at :1:28 has type String, but Num is expected";
+
+  (* Fields of nested records are not generalized (formal core, section
+     4.2, steps 5 and 6). *)
+  check_file_error "case R19"
+    "r = { id: x -> x, both: () -> { a = id(1), b = id(\"s\"), << a } }"
+    "The expression at :1:51 has type String, but Num is expected";
+  check_file_error "nor is a local in a component with a field"
+    "r = { first: x -> swap(x), swap = x -> first(x), a: swap(1), b: swap(\"s\") }"
+    "The expression at :1:70 has type String, but Num is expected";
+  check_file "which locals alone would be"
+    "r = { first = x -> swap(x), swap = x -> first(x), a: swap(1), b: swap(\"s\") }"
+    "r: { a: ?X, b: ?Y }";
+  check_file_error "nor does a later local generalize a field's variables"
+    "r = { id: x -> x, g = y -> id(y), a: g(1), b: g(\"s\") }"
+    "The expression at :1:49 has type String, but Num is expected";
 
   if !failures > 0 then exit 1 else print_endline "infer tests passed"
