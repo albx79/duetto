@@ -28,23 +28,51 @@ let position (loc : Ast.location) = loc.start_pos
 
 let unit = Record ([], Closed)
 
-(* A fresh copy of a signature: each generalization variable becomes a
-   fresh flexible one, and each row variable a fresh row with its lacks
-   set (formal core, section 3.3). *)
-let instantiate level (s : Scheme.t) =
+(* Where a position sits in a type (formal core, section 3.2): positive
+   where values come out, negative where they go in. Function parameters
+   flip it; list elements, record fields and results keep it. *)
+type polarity =
+  | Positive
+  | Negative
+
+let flip = function
+  | Positive -> Negative
+  | Negative -> Positive
+
+(* A fresh copy of the signature of [name], used at [origin]: each
+   generalization variable becomes a fresh flexible one, and each row
+   variable a fresh row with its lacks set (formal core, section 3.3).
+
+   Concrete label sets and Never are freshened by polarity (section 3.2).
+   At a positive position, a label set becomes a fresh variable with that
+   lower bound: the labels may come out of [name]. At a negative one it
+   becomes the upper bound: only those labels may go in. Never becomes a
+   fresh variable at a positive position, since a source of no values can
+   be used at any type, and stays Never at a negative one.
+
+   [polarity] is that of the whole type: Positive at a use (fresh⁺), and
+   Negative when a field's body is checked against its own signature
+   (fresh⁻, step 7). *)
+let instantiate ?(polarity = Positive) ~(origin : Position.t) ~name level (s : Scheme.t) =
   let types = Hashtbl.create 8 and rows = Hashtbl.create 8 in
-  let rec copy = function
+  let rec copy polarity = function
     | Scheme.Num -> Num
     | Scheme.String -> String
-    | Scheme.Never | Scheme.Labels _ ->
-        invalid_arg "Infer.instantiate: labels and Never come with step 4"
-    | Scheme.List t -> List (copy t)
+    | Scheme.Never ->
+        (match polarity with
+         | Positive -> fresh_var ~level
+         | Negative -> Never)
+    | Scheme.Labels set ->
+        (match polarity with
+         | Positive -> fresh_labels ~lower:(List.map (fun l -> (l, origin)) set) ()
+         | Negative -> fresh_labels ~upper:[ (set, { at = origin; signature = Some name }) ] ())
+    | Scheme.List t -> List (copy polarity t)
     | Scheme.Record (fields, row) ->
-        let fields = List.map (fun (f, t) -> (f, copy t)) fields in
+        let fields = List.map (fun (f, t) -> (f, copy polarity t)) fields in
         Record (fields, copy_row row)
     | Scheme.Function (params, result) ->
-        let params = List.map copy params in
-        Function (params, copy result)
+        let params = List.map (copy (flip polarity)) params in
+        Function (params, copy polarity result)
     | Scheme.Var x ->
         (match Hashtbl.find_opt types x with
          | Some t -> t
@@ -63,7 +91,7 @@ let instantiate level (s : Scheme.t) =
              Hashtbl.add rows r row;
              row)
   in
-  copy s.body
+  copy polarity s.body
 
 (* Marks the variables deeper than [level] as generalized. Only variables
    created while typing the binding are that deep: anything reachable from
@@ -211,7 +239,9 @@ let unify_at loc ~expected ~actual =
         (* Reported where the label and the case are, wherever the two
            sets happened to meet. *)
         | Unify.Unhandled_label { label; origin; handler } ->
-            error (Diagnostic.Unhandled_label { label; origin; handler })
+            error
+              (Diagnostic.Unhandled_label
+                 { label; origin; handler = handler.at; signature = handler.signature })
         | Unify.Clash _ -> None
         | Unify.Missing_field f -> Some (Printf.sprintf "the field '%s' is missing" f)
         | Unify.Extra_field f -> Some (Printf.sprintf "the field '%s' is not expected" f)
@@ -237,9 +267,10 @@ let rec infer env (e : Core.expr) : ty =
        | None -> invalid_arg ("Infer.infer: unbound " ^ Core.var_to_string v))
   | Core.Field v ->
       (match Hashtbl.find_opt env.fields v.id with
-       | Some s -> instantiate env.level s
+       | Some s -> instantiate ~origin:(position e.loc) ~name:v.name env.level s
        | None -> invalid_arg ("Infer.infer: no signature for " ^ v.name))
-  | Core.Builtin b -> instantiate env.level (Builtins.scheme b)
+  | Core.Builtin b ->
+      instantiate ~origin:(position e.loc) ~name:(Builtins.to_string b) env.level (Builtins.scheme b)
   | Core.List items ->
       let element = fresh_var ~level:env.level in
       List.iter

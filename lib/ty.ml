@@ -6,6 +6,13 @@
 
 module Names = Set.Make (String)
 
+(* What restricts a label set: a case, or the signature of a field or
+   built-in, by name, at the position of its use. *)
+type handler = {
+  at : Position.t;
+  signature : string option;
+}
+
 type ty =
   | Num
   | String
@@ -57,9 +64,9 @@ and lvar = {
      came from, in the order they arrived. *)
   mutable lower : (string * Position.t) list;
   (* The upper bound is the intersection of these sets: the labels each
-     case, or signature, handles, with its position. No sets means any
-     label. *)
-  mutable upper : (string list * Position.t) list;
+     case, or signature, handles, with what restricts it. No sets means
+     any label. *)
+  mutable upper : (string list * handler) list;
   (* Set when the variable is merged with another. *)
   mutable label_link : lvar option;
 }

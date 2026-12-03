@@ -158,6 +158,9 @@ type error =
       label: string;
       origin: position;
       handler: position;
+      (* None for a case; the name of a field or built-in whose signature
+         does not accept the label. *)
+      signature: string option;
     }
 
 exception Error of error
@@ -355,9 +358,13 @@ let string_of_error = function
         (string_of_position position) expected
         (if expected = 1 then "" else "s") actual
 
-  | Unhandled_label { label; origin; handler } ->
+  | Unhandled_label { label; origin; handler; signature = None } ->
       Printf.sprintf "The label '%s from %s can reach the case at %s, which does not handle it"
         label (string_of_position origin) (string_of_position handler)
+
+  | Unhandled_label { label; origin; handler; signature = Some name } ->
+      Printf.sprintf "The label '%s from %s can reach '%s' at %s, which does not accept it"
+        label (string_of_position origin) name (string_of_position handler)
 
 let string_of_warning = function
   | Repeated_union_member { member; position } ->

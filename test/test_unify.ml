@@ -22,8 +22,9 @@ let describe = function
   | U.Extra_field f -> "extra field: " ^ f
   | U.Duplicate_field f -> "duplicate field: " ^ f
   | U.Unhandled_label { label; origin; handler } ->
-      Printf.sprintf "unhandled: '%s from %d:%d, case at %d:%d" label origin.line origin.column
-        handler.line handler.column
+      Printf.sprintf "unhandled: '%s from %d:%d, %s at %d:%d" label origin.line origin.column
+        (match handler.signature with None -> "case" | Some name -> name)
+        handler.at.line handler.at.column
 
 (* [unify e a] must succeed, after which each type in [after] must print
    as given. *)
@@ -216,10 +217,11 @@ let () =
 
   (* ---- Label sets and Never (formal core, section 3.2) ---- *)
   let at line column = { Duetto.Position.filename = ""; line; column } in
+  let case line column = { at = at line column; signature = None } in
   let labels ?(lower = []) ?(upper = []) () =
     fresh_labels
       ~lower:(List.map (fun (l, (line, column)) -> (l, at line column)) lower)
-      ~upper:(List.map (fun (set, (line, column)) -> (set, at line column)) upper)
+      ~upper:(List.map (fun (set, (line, column)) -> (set, case line column)) upper)
       ()
   in
   let lvar_of = function
@@ -263,7 +265,7 @@ let () =
   (* Raising a bound runs the check too. *)
   let l = labels ~lower:[ ("a", (1, 1)); ("b", (1, 5)) ] () in
   check_raises "a case that handles too few labels"
-    (fun () -> U.add_upper (lvar_of l) [ "a" ] (at 4 1))
+    (fun () -> U.add_upper (lvar_of l) [ "a" ] (case 4 1))
     "unhandled: 'b from 1:5, case at 4:1";
   let l = labels ~upper:[ ([ "a" ], (4, 1)) ] () in
   check_raises "a label that reaches a case" (fun () -> U.add_lower (lvar_of l) "b" (at 1 5))
@@ -277,7 +279,7 @@ let () =
   let one = labels () and other = labels ~lower:[ ("b", (1, 5)) ] () in
   U.unify one other;
   check_raises "a bound added to one side of a merge"
-    (fun () -> U.add_upper (lvar_of one) [ "a" ] (at 4 1))
+    (fun () -> U.add_upper (lvar_of one) [ "a" ] (case 4 1))
     "unhandled: 'b from 1:5, case at 4:1";
 
   check "Never" Never Never [];

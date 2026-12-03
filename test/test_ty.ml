@@ -65,6 +65,7 @@ let () =
 
   (* ---- Label sets and Never (formal core, section 3.2) ---- *)
   let at line column = { Duetto.Position.filename = ""; line; column } in
+  let case line column = { at = at line column; signature = None } in
   let lvar_of = function
     | Labels l -> l
     | _ -> invalid_arg "lvar_of"
@@ -74,17 +75,17 @@ let () =
     (fresh_labels ~lower:[ ("lt", at 1 1); ("eq", at 1 5); ("gt", at 1 9) ] ())
     "'lt | 'eq | 'gt";
   check "the lower bound, even with an upper bound"
-    (fresh_labels ~lower:[ ("a", at 1 1) ] ~upper:[ ([ "a"; "b" ], at 2 1) ] ())
+    (fresh_labels ~lower:[ ("a", at 1 1) ] ~upper:[ ([ "a"; "b" ], case 2 1) ] ())
     "'a";
   check "the upper bound, when nothing flows in"
-    (fresh_labels ~upper:[ ([ "a"; "b" ], at 2 1) ] ())
+    (fresh_labels ~upper:[ ([ "a"; "b" ], case 2 1) ] ())
     "'a | 'b";
   check "the upper bound is the intersection, in the first set's order"
-    (fresh_labels ~upper:[ ([ "a"; "b"; "c" ], at 2 1); ([ "c"; "a" ], at 3 1) ] ())
+    (fresh_labels ~upper:[ ([ "a"; "b"; "c" ], case 2 1); ([ "c"; "a" ], case 3 1) ] ())
     "'a | 'c";
   check "a variable, when unbounded" (Function ([fresh_labels ()], Num)) "(?X) -> Num";
   check "a label set as a parameter"
-    (Function ([fresh_labels ~upper:[ ([ "true"; "false" ], at 1 1) ] ()], Num))
+    (Function ([fresh_labels ~upper:[ ([ "true"; "false" ], case 1 1) ] ()], Num))
     "('true | 'false) -> Num";
 
   (* A merged variable stands for the one it was merged with. *)

@@ -74,6 +74,9 @@ let () =
   check "a fresh copy at each use" "(xs, ys) -> length(xs) + length(ys)" "([?X], [?Y]) -> Num";
   check "fold" "xs -> fold(xs, 0, (sum, x) -> sum + x)" "([Num]) -> Num";
   check "map" "xs -> map(xs, x -> x.name)" "([{ name: ?X, .. }]) -> [X]";
+  (* The callback's result is negative in filter's signature, so it gets
+     the upper bound 'true | 'false (formal core, section 3.2). *)
+  check "filter" "(xs, f) -> filter(xs, f)" "([?X], (X) -> 'true | 'false) -> [X]";
 
   (* Errors, with the types as they were before unification. *)
   check_error "an element of another type" "[1, \"a\"]"
@@ -151,5 +154,70 @@ let () =
   check_file_error "nor does a later local generalize a field's variables"
     "r = { id: x -> x, g = y -> id(y), a: g(1), b: g(\"s\") }"
     "The expression at :1:49 has type String, but Num is expected";
+
+  (* ---- Freshening by polarity (formal core, section 3.2) ---- *)
+  let module S = Duetto.Scheme in
+  let module T = Duetto.Ty in
+  let origin = { Duetto.Position.filename = ""; line = 1; column = 1 } in
+  let inst ?polarity ty = Duetto.Infer.instantiate ?polarity ~origin ~name:"f" 0 (S.of_ty ty) in
+  let bounds t =
+    match T.repr t with
+    | T.Labels l -> (T.lower_bound l, T.upper_bound l)
+    | _ -> invalid_arg "bounds: not a label set"
+  in
+  let parts t =
+    match T.repr t with
+    | T.Function (params, result) -> (params, result)
+    | _ -> invalid_arg "parts: not a function"
+  in
+  let check_bounds name t expected =
+    let show (lower, upper) =
+      Printf.sprintf "lower [%s], upper %s" (String.concat "; " lower)
+        (match upper with None -> "any" | Some u -> "[" ^ String.concat "; " u ^ "]")
+    in
+    let actual = bounds t in
+    if actual <> expected then fail name "  expected: %s\n  actual:   %s" (show expected) (show actual)
+  in
+  let unit = S.Record ([], S.Closed) in
+  let ab = S.Labels [ "a"; "b" ] in
+
+  check_bounds "a result is a source: its labels are the lower bound"
+    (snd (parts (inst (S.Function ([ unit ], ab))))) ([ "a"; "b" ], None);
+  check_bounds "a parameter is a sink: its labels are the upper bound"
+    (List.hd (fst (parts (inst (S.Function ([ ab ], S.Num)))))) ([], Some [ "a"; "b" ]);
+  let callback = List.hd (fst (parts (inst (S.Function ([ S.Function ([ ab ], S.Num) ], S.Num))))) in
+  check_bounds "a callback's parameter flips back to a source"
+    (List.hd (fst (parts callback))) ([ "a"; "b" ], None);
+  let callback = List.hd (fst (parts (inst (S.Function ([ S.Function ([ S.Num ], ab) ], S.Num))))) in
+  check_bounds "a callback's result is a sink" (snd (parts callback)) ([], Some [ "a"; "b" ]);
+  (match T.repr (List.hd (fst (parts (inst (S.Function ([ S.Record ([ ("f", S.List ab) ], S.Closed) ], S.Num)))))) with
+   | T.Record ([ (_, T.List l) ], _) ->
+       check_bounds "list elements and record fields keep the polarity" l ([], Some [ "a"; "b" ])
+   | _ -> fail "list elements and record fields keep the polarity" "  unexpected shape");
+
+  (* The flipped copy, for checking a field against its own signature. *)
+  let params, result = parts (inst ~polarity:Duetto.Infer.Negative (S.Function ([ ab ], S.Labels [ "c" ]))) in
+  check_bounds "fresh⁻: a parameter is a source" (List.hd params) ([ "a"; "b" ], None);
+  check_bounds "fresh⁻: a result is a sink" result ([], Some [ "c" ]);
+
+  (* A sink remembers whose signature restricts it, for messages. *)
+  (match T.repr (List.hd (fst (parts (inst (S.Function ([ ab ], S.Num)))))) with
+   | T.Labels l ->
+       (match (T.label_repr l).upper with
+        | [ (_, { T.signature = Some "f"; _ }) ] -> ()
+        | _ -> fail "a sink names its signature" "  wrong handler")
+   | _ -> fail "a sink names its signature" "  not a label set");
+
+  (* Never: a source of no values fits any type; a sink stays Never. *)
+  let _, result = parts (inst (S.Function ([ unit ], S.List S.Never))) in
+  if T.to_string result <> "[?X]" then fail "Never in a result becomes a variable" "  %s" (T.to_string result);
+  let params, _ = parts (inst (S.Function ([ S.Never ], S.Num))) in
+  if T.to_string (List.hd params) <> "Never" then
+    fail "Never in a parameter stays Never" "  %s" (T.to_string (List.hd params));
+
+  (* One generalization variable is one variable, at any polarity. *)
+  let params, result = parts (inst (S.Function ([ S.Var 0 ], S.Var 0))) in
+  Duetto.Unify.unify (List.hd params) T.Num;
+  if T.to_string result <> "Num" then fail "a variable is shared" "  %s" (T.to_string result);
 
   if !failures > 0 then exit 1 else print_endline "infer tests passed"

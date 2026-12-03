@@ -32,7 +32,7 @@ type failure =
   | Unhandled_label of {
       label : string;
       origin : Position.t;
-      handler : Position.t;
+      handler : handler;
     }
 
 exception Error of failure
@@ -102,8 +102,7 @@ let add_lower l label origin =
     check_bounds l
   end
 
-(* ℓ ⊆ set: only these labels are handled, by the case or signature at
-   [handler]. *)
+(* ℓ ⊆ set: only these labels are handled, by [handler]. *)
 let add_upper l set handler =
   let l = label_repr l in
   l.upper <- l.upper @ [ (set, handler) ];
