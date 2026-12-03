@@ -21,6 +21,9 @@ let describe = function
   | U.Missing_field f -> "missing field: " ^ f
   | U.Extra_field f -> "extra field: " ^ f
   | U.Duplicate_field f -> "duplicate field: " ^ f
+  | U.Unhandled_label { label; origin; handler } ->
+      Printf.sprintf "unhandled: '%s from %d:%d, case at %d:%d" label origin.line origin.column
+        handler.line handler.column
 
 (* [unify e a] must succeed, after which each type in [after] must print
    as given. *)
@@ -210,5 +213,76 @@ let () =
    | () -> fail "a generalized row is not bound" "  it was bound"
    | exception Invalid_argument _ -> ()
    | exception U.Error _ -> fail "a generalized row is not bound" "  unification failed instead");
+
+  (* ---- Label sets and Never (formal core, section 3.2) ---- *)
+  let at line column = { Duetto.Position.filename = ""; line; column } in
+  let labels ?(lower = []) ?(upper = []) () =
+    fresh_labels
+      ~lower:(List.map (fun (l, (line, column)) -> (l, at line column)) lower)
+      ~upper:(List.map (fun (set, (line, column)) -> (set, at line column)) upper)
+      ()
+  in
+  let lvar_of = function
+    | Labels l -> l
+    | _ -> invalid_arg "lvar_of"
+  in
+  (* Runs [f], which must fail with [expected]. *)
+  let check_raises name f expected =
+    match f () with
+    | () -> fail name "  expected: %s\n  actual: success" expected
+    | exception U.Error e ->
+        let actual = describe e in
+        if actual <> expected then fail name "  expected: %s\n  actual:   %s" expected actual
+  in
+
+  let a = labels ~lower:[ ("a", (1, 1)) ] () and b = labels ~lower:[ ("b", (1, 5)) ] () in
+  check "merging unions the lower bounds" a b [ (a, "'a | 'b"); (b, "'a | 'b") ];
+  let a = labels ~lower:[ ("a", (1, 1)) ] () and handled = labels ~upper:[ ([ "a"; "b" ], (2, 1)) ] () in
+  check "a label that is handled" handled a [ (handled, "'a") ];
+  let c = labels ~lower:[ ("c", (1, 5)) ] () and handled = labels ~upper:[ ([ "a"; "b" ], (2, 3)) ] () in
+  check_failure "a label that is not handled" handled c "unhandled: 'c from 1:5, case at 2:3";
+  let c = labels ~lower:[ ("c", (1, 5)) ] () and handled = labels ~upper:[ ([ "a"; "b" ], (2, 3)) ] () in
+  check_failure "in either order" c handled "unhandled: 'c from 1:5, case at 2:3";
+  let c = labels ~lower:[ ("c", (1, 1)) ] () in
+  let handled = labels ~upper:[ ([ "a"; "b"; "c" ], (2, 1)); ([ "a"; "b" ], (3, 1)) ] () in
+  check_failure "the case that excludes the label is named" handled c
+    "unhandled: 'c from 1:1, case at 3:1";
+  let one = labels ~upper:[ ([ "a"; "b" ], (2, 1)) ] () and other = labels ~upper:[ ([ "b"; "c" ], (3, 1)) ] () in
+  check "merging intersects the upper bounds" one other [ (one, "'b") ];
+  let a = labels ~lower:[ ("a", (1, 1)) ] () in
+  check "a label set with itself" a a [ (a, "'a") ];
+
+  let x = var () and a = labels ~lower:[ ("a", (1, 1)) ] () in
+  check "a type variable can be a label set" x a [ (x, "'a") ];
+  check "and then merges like one" x (labels ~lower:[ ("b", (1, 5)) ] ()) [ (x, "'a | 'b") ];
+  check_failure "a label set is not another type" (labels ~lower:[ ("a", (1, 1)) ] ()) Num
+    "clash: 'a vs Num";
+  let a = labels ~lower:[ ("a", (1, 1)) ] () and b = labels ~lower:[ ("b", (1, 5)) ] () in
+  check "inside lists" (List a) (List b) [ (List a, "['a | 'b]") ];
+
+  (* Raising a bound runs the check too. *)
+  let l = labels ~lower:[ ("a", (1, 1)); ("b", (1, 5)) ] () in
+  check_raises "a case that handles too few labels"
+    (fun () -> U.add_upper (lvar_of l) [ "a" ] (at 4 1))
+    "unhandled: 'b from 1:5, case at 4:1";
+  let l = labels ~upper:[ ([ "a" ], (4, 1)) ] () in
+  check_raises "a label that reaches a case" (fun () -> U.add_lower (lvar_of l) "b" (at 1 5))
+    "unhandled: 'b from 1:5, case at 4:1";
+  let l = labels ~lower:[ ("a", (1, 1)) ] () in
+  U.add_lower (lvar_of l) "a" (at 9 9);
+  if (lvar_of l).lower <> [ ("a", at 1 1) ] then
+    fail "a label keeps where it first came from" "  origin replaced";
+
+  (* Merged variables share their bounds from then on. *)
+  let one = labels () and other = labels ~lower:[ ("b", (1, 5)) ] () in
+  U.unify one other;
+  check_raises "a bound added to one side of a merge"
+    (fun () -> U.add_upper (lvar_of one) [ "a" ] (at 4 1))
+    "unhandled: 'b from 1:5, case at 4:1";
+
+  check "Never" Never Never [];
+  check_failure "Never is not another type" Never Num "clash: Never vs Num";
+  let x = var () in
+  check "a type variable can be Never" x Never [ (x, "Never") ];
 
   if !failures > 0 then exit 1 else print_endline "unify tests passed"

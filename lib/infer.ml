@@ -208,6 +208,10 @@ let unify_at loc ~expected ~actual =
       let detail =
         match failure with
         | Unify.Infinite _ -> error (Diagnostic.Infinite_type { position })
+        (* Reported where the label and the case are, wherever the two
+           sets happened to meet. *)
+        | Unify.Unhandled_label { label; origin; handler } ->
+            error (Diagnostic.Unhandled_label { label; origin; handler })
         | Unify.Clash _ -> None
         | Unify.Missing_field f -> Some (Printf.sprintf "the field '%s' is missing" f)
         | Unify.Extra_field f -> Some (Printf.sprintf "the field '%s' is not expected" f)

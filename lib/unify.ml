@@ -1,6 +1,6 @@
-(* Unification of inference types (formal core, section 3.3): making two
-   types equal by binding flexible variables. Label sets come with step 4,
-   and rigid variables with step 5.
+(* Unification of inference types (formal core, sections 3.2 and 3.3):
+   making two types equal by binding flexible variables and merging label
+   sets. Rigid variables come with step 5.
 
    Unification is eager: each equation is solved when typing meets it, so
    a failure is reported where it is found. A failure leaves the bindings
@@ -26,6 +26,14 @@ type failure =
   (* A row would get a field it lacks, so the field would appear twice in
      a record (the lacks invariant). *)
   | Duplicate_field of string
+  (* A label that may flow into a label set is not handled there: the
+     label, where it came from, and the case or signature that excludes
+     it (formal core, section 3.2). *)
+  | Unhandled_label of {
+      label : string;
+      origin : Position.t;
+      handler : Position.t;
+    }
 
 exception Error of failure
 
@@ -75,6 +83,44 @@ let bind v t =
 
 let field_names fields = Names.of_list (List.map fst fields)
 
+(* The bound invariant (formal core, section 3.2): every label that may
+   flow in is handled. A violation names the first restriction that
+   excludes the label. *)
+let check_bounds l =
+  List.iter
+    (fun (label, origin) ->
+      match List.find_opt (fun (set, _) -> not (List.mem label set)) l.upper with
+      | Some (_, handler) -> fail (Unhandled_label { label; origin; handler })
+      | None -> ())
+    l.lower
+
+(* {'label} ⊆ ℓ: the label may flow into the set, from [origin]. *)
+let add_lower l label origin =
+  let l = label_repr l in
+  if not (List.mem_assoc label l.lower) then begin
+    l.lower <- l.lower @ [ (label, origin) ];
+    check_bounds l
+  end
+
+(* ℓ ⊆ set: only these labels are handled, by the case or signature at
+   [handler]. *)
+let add_upper l set handler =
+  let l = label_repr l in
+  l.upper <- l.upper @ [ (set, handler) ];
+  check_bounds l
+
+(* ℓ ~ ℓ': one variable, with both lower bounds and both upper bounds. The
+   expected side's labels come first, for printing. *)
+let merge_labels expected actual =
+  let expected = label_repr expected and actual = label_repr actual in
+  if expected != actual then begin
+    let extra = List.filter (fun (label, _) -> not (List.mem_assoc label expected.lower)) actual.lower in
+    actual.lower <- expected.lower @ extra;
+    actual.upper <- expected.upper @ actual.upper;
+    expected.label_link <- Some actual;
+    check_bounds actual
+  end
+
 (* Binds the row [rv] to [fields] and the row [rest]. [rv] must not lack
    any of the fields. [rest] then lacks everything [rv] lacked, and the new
    fields too, which is what putting them in front of it means: an
@@ -102,7 +148,7 @@ let rec unify expected actual =
   | Var v, _ -> bind v actual
   | _, Var u -> bind u expected
   | Num, Num | String, String | Never, Never -> ()
-  | Labels _, Labels _ -> invalid_arg "Unify.unify: label sets come with step 4b"
+  | Labels e, Labels a -> merge_labels e a
   | List e, List a -> unify e a
   | Function (pe, re), Function (pa, ra) ->
       let ne = List.length pe and na = List.length pa in

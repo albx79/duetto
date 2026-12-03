@@ -154,6 +154,11 @@ type error =
       actual: int;
       position: position;
     }
+  | Unhandled_label of {
+      label: string;
+      origin: position;
+      handler: position;
+    }
 
 exception Error of error
 
@@ -349,6 +354,10 @@ let string_of_error = function
       Printf.sprintf "The function at %s takes %d argument%s, but is given %d"
         (string_of_position position) expected
         (if expected = 1 then "" else "s") actual
+
+  | Unhandled_label { label; origin; handler } ->
+      Printf.sprintf "The label '%s from %s can reach the case at %s, which does not handle it"
+        label (string_of_position origin) (string_of_position handler)
 
 let string_of_warning = function
   | Repeated_union_member { member; position } ->
