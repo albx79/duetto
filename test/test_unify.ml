@@ -25,6 +25,7 @@ let describe = function
       Printf.sprintf "unhandled: '%s from %d:%d, %s at %d:%d" label origin.line origin.column
         (match handler.signature with None -> "case" | Some name -> name)
         handler.at.line handler.at.column
+  | U.Fixed_row r -> "fixed row: " ^ rigid_row_to_string r
 
 (* [unify e a] must succeed, after which each type in [after] must print
    as given. *)
@@ -113,7 +114,7 @@ let () =
   let row ?(level = 0) lacks = fresh_row ~level ~lacks:(Names.of_list lacks) in
   let rvar_of = function
     | Row_var r -> r
-    | Closed -> invalid_arg "rvar_of"
+    | Closed | Rigid_row _ -> invalid_arg "rvar_of"
   in
   let check_lacks name r expected =
     let actual = Names.elements (rvar_of r).lacks in
@@ -286,5 +287,52 @@ let () =
   check_failure "Never is not another type" Never Num "clash: Never vs Num";
   let x = var () in
   check "a type variable can be Never" x Never [ (x, "Never") ];
+
+  (* ---- Rigid variables (formal core, sections 3.3 and 5.2) ---- *)
+  let rigid name = fresh_rigid ~name ~scope:"this spec" in
+  let rigid_row ?name lacks = fresh_rigid_row ?name ~lacks:(Names.of_list lacks) ~scope:"this spec" () in
+  let a = rigid "A" in
+  check "a rigid variable equals itself" (fn [a] a) (fn [a] a) [];
+  check_failure "and nothing else" a Num "clash: A vs Num";
+  check_failure "not even another rigid variable" a (rigid "B") "clash: A vs B";
+  check_failure "inside a type" (List Num) (List a) "clash: Num vs A";
+  let x = var () in
+  check "a flexible variable can be a rigid one" x a [ (x, "A") ];
+  (* Case R15: a label set is not a rigid variable. *)
+  check_failure "a label set is not a rigid variable" a (labels ~lower:[ ("a", (1, 1)) ] ())
+    "clash: A vs 'a";
+
+  (* A rigid row stands for fixed but unknown fields: as in case A3,
+     projecting a field it has works... *)
+  let p = Record ([ ("name", String) ], rigid_row [ "name" ]) in
+  let x = var () in
+  check "projecting from a rigid row" (Record ([ ("name", x) ], row [ "name" ])) p [ (x, "String") ];
+  (* ...but it cannot supply a field it does not show, *)
+  check_failure "a rigid row supplies no fields" (Record ([ ("age", var ()) ], row [ "age" ])) p
+    "missing field: age";
+  (* absorb one, *)
+  let r = rigid_row [ "a" ] in
+  check_failure "a rigid row absorbs no fields" (Record ([ ("a", Num) ], r))
+    (Record ([ ("a", Num); ("b", Num) ], row [ "a"; "b" ])) "extra field: b";
+  (* or be closed, or be another rigid row. *)
+  let r = rigid_row [ "a" ] in
+  check_failure "a rigid row is not closed" (Record ([ ("a", Num) ], r)) (Record ([ ("a", Num) ], Closed))
+    "fixed row: ..";
+  check_failure "nor another rigid row" (Record ([ ("a", Num) ], rigid_row ~name:"R" [ "a" ]))
+    (Record ([ ("a", Num) ], rigid_row [ "a" ])) "fixed row: ..R";
+  check_failure "a different field is reported first" (Record ([ ("a", Num) ], rigid_row [ "a" ]))
+    (Record ([ ("b", Num) ], Closed)) "missing field: a";
+  let r = rigid_row [ "a" ] in
+  check "a rigid row equals itself" (Record ([ ("a", Num) ], r)) (Record ([ ("a", Num) ], r)) [];
+
+  (* A flexible row can become a rigid one, if the rigid row lacks every
+     field the flexible one must lack. *)
+  let r = rigid_row ~name:"R" [ "a"; "b" ] in
+  let flexible = Record ([ ("a", Num) ], row [ "a" ]) in
+  check "a flexible row becomes a rigid one" (Record ([ ("a", Num); ("b", Num) ], r)) flexible
+    [ (flexible, "{ a: Num, b: Num, ..R }") ];
+  check_failure "not if the rigid row might contain a field the flexible one lacks"
+    (Record ([ ("a", Num) ], rigid_row [ "a" ])) (Record ([ ("a", Num) ], row [ "a"; "z" ]))
+    "duplicate field: z";
 
   if !failures > 0 then exit 1 else print_endline "unify tests passed"

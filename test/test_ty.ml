@@ -18,7 +18,7 @@ let tvar_of = function
 
 let rvar_of = function
   | Row_var r -> r
-  | Closed -> invalid_arg "rvar_of"
+  | Closed | Rigid_row _ -> invalid_arg "rvar_of"
 
 let () =
   check "Num" Num "Num";
@@ -96,5 +96,17 @@ let () =
   if lower_bound (lvar_of a) <> [ "a"; "b" ] then fail "lower_bound follows merges" "  wrong bound";
   let unbounded = fresh_labels () in
   if upper_bound (lvar_of unbounded) <> None then fail "no upper bound means any label" "  bounded";
+
+  (* ---- Rigid variables (formal core, section 5.2) ---- *)
+  let a = fresh_rigid ~name:"A" ~scope:"this spec" in
+  check "a rigid variable prints as written" (Function ([a], a)) "(A) -> A";
+  check "next to a flexible one" (let x = var () in Function ([a; x], x)) "(A, ?X) -> X";
+  check "a named rigid row"
+    (let r = fresh_rigid_row ~name:"R" ~lacks:(Names.of_list ["a"]) ~scope:"this spec" () in
+     Function ([Record ([ ("a", Num) ], r)], Record ([], r)))
+    "({ a: Num, ..R }) -> { ..R }";
+  check "an anonymous rigid row"
+    (Record ([ ("name", String) ], fresh_rigid_row ~lacks:(Names.of_list ["name"]) ~scope:"this spec" ()))
+    "{ name: String, .. }";
 
   if !failures > 0 then exit 1 else print_endline "ty tests passed"

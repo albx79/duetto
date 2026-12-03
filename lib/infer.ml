@@ -104,7 +104,7 @@ let instantiate ?(polarity = Positive) ~(origin : Position.t) ~name level (s : S
    sets will never be generalized (formal core, section 3.2). *)
 let rec generalize level t =
   match repr t with
-  | Num | String | Never | Labels _ -> ()
+  | Num | String | Never | Labels _ | Rigid _ -> ()
   | List t -> generalize level t
   | Function (params, result) ->
       List.iter (generalize level) params;
@@ -123,7 +123,7 @@ let instantiate_local level t =
   let types = Hashtbl.create 8 and rows = Hashtbl.create 8 in
   let rec copy t =
     match repr t with
-    | (Num | String | Never | Labels _) as t -> t
+    | (Num | String | Never | Labels _ | Rigid _) as t -> t
     | List t -> List (copy t)
     | Record (fields, row) ->
         let fields, row = record_fields fields row in
@@ -234,10 +234,11 @@ let written_arity params =
 
 (* Unifies, and turns a failure into a diagnostic at [loc]. *)
 let unify_at loc ~expected ~actual =
-  let before = [ to_scheme actual; to_scheme expected ] in
+  let before = [ snapshot actual; snapshot expected ] in
   try Unify.unify expected actual with
   | Unify.Error failure ->
       let position = position loc in
+      let rigid_detail r = Printf.sprintf "%s stands for any type in %s" r.rigid_name r.rigid_scope in
       let detail =
         match failure with
         | Unify.Infinite _ -> error (Diagnostic.Infinite_type { position })
@@ -247,14 +248,17 @@ let unify_at loc ~expected ~actual =
             error
               (Diagnostic.Unhandled_label
                  { label; origin; handler = handler.at; signature = handler.signature })
+        | Unify.Clash (Rigid r, _) | Unify.Clash (_, Rigid r) -> Some (rigid_detail r)
         | Unify.Clash _ -> None
+        | Unify.Fixed_row r ->
+            Some (Printf.sprintf "'%s' stands for any other fields in %s" (rigid_row_to_string r) r.rigid_row_scope)
         | Unify.Missing_field f -> Some (Printf.sprintf "the field '%s' is missing" f)
         | Unify.Extra_field f -> Some (Printf.sprintf "the field '%s' is not expected" f)
         | Unify.Duplicate_field f -> Some (Printf.sprintf "the field '%s' would appear twice" f)
         | Unify.Arity (e, a) ->
             Some (Printf.sprintf "a function with %d parameters cannot take %d" a e)
       in
-      (match Scheme.to_strings before with
+      (match strings_of_snapshots before with
        | [ actual; expected ] ->
            error (Diagnostic.Type_mismatch { actual; expected; detail; position })
        | _ -> assert false)

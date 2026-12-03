@@ -1,8 +1,6 @@
 (* Inference types (formal core, section 2.1). Unlike signatures (Scheme),
    they are mutable: unification binds a variable by setting its link, and
-   every type that contains the variable sees the binding.
-
-   Rigid variables come with step 5. *)
+   every type that contains the variable sees the binding. *)
 
 module Names = Set.Make (String)
 
@@ -30,6 +28,17 @@ type ty =
      signatures. *)
   | Function of ty list * ty
   | Var of tvar
+  (* A rigid variable: some type that is fixed but unknown, such as A in a
+     spec's some(?A). It is never bound, and equals only itself (formal
+     core, sections 5.2 and 5.3). *)
+  | Rigid of rigid
+
+and rigid = {
+  rigid_id : int;
+  rigid_name : string;
+  (* Where the variable stands for any type, for messages: "this spec". *)
+  rigid_scope : string;
+}
 
 (* A flexible type variable. Its level is the depth of the binding where
    it was created, and decides whether it may be generalized; a
@@ -43,6 +52,19 @@ and tvar = {
 and row =
   | Closed
   | Row_var of rvar
+  (* A rigid row: other fields that are fixed but unknown, from .. or ..?R
+     in a spec's some. It neither absorbs nor supplies fields, and equals
+     only itself (formal core, section 3.3). *)
+  | Rigid_row of rigid_row
+
+and rigid_row = {
+  rigid_row_id : int;
+  (* None for an anonymous "..". *)
+  rigid_row_name : string option;
+  (* Fixed: a rigid row's lacks set cannot grow. *)
+  rigid_lacks : Names.t;
+  rigid_row_scope : string;
+}
 
 (* A flexible row variable. Once bound, it stands for more fields and
    another row. *)
@@ -90,6 +112,18 @@ let fresh_row ~level ~lacks =
 let fresh_labels ?(lower = []) ?(upper = []) () =
   Labels { label_id = fresh_id (); lower; upper; label_link = None }
 
+let fresh_rigid ~name ~scope = Rigid { rigid_id = fresh_id (); rigid_name = name; rigid_scope = scope }
+
+let fresh_rigid_row ?name ~lacks ~scope () =
+  Rigid_row
+    { rigid_row_id = fresh_id (); rigid_row_name = name; rigid_lacks = lacks; rigid_row_scope = scope }
+
+(* How a rigid row is written: ".." or "..R". *)
+let rigid_row_to_string r =
+  match r.rigid_row_name with
+  | None -> ".."
+  | Some name -> ".." ^ name
+
 (* Follows a label-set variable's merges to the one that stands for it. *)
 let rec label_repr l =
   match l.label_link with
@@ -119,22 +153,33 @@ let rec repr t =
   | _ -> t
 
 (* A record's fields, including those its row has been bound to, and the
-   row it finally ends with: a closed row, or an unbound row variable. *)
+   row it finally ends with: a closed row, an unbound row variable, or a
+   rigid row. *)
 let rec record_fields fields row =
   match row with
   | Row_var { row_link = Some (more, row'); _ } -> record_fields (fields @ more) row'
   | _ -> (fields, row)
 
-(* Converts to a signature type, to print it. Unbound variables become
-   generalization variables, numbered by their ids, so two occurrences of
-   one variable print as the same name.
+(* An immutable copy of a type, to print it later: a signature type, in
+   which unbound variables are generalization variables numbered by their
+   ids, and the names of the rigid variables in it, which print as
+   written.
 
    A label-set variable prints as its lower bound, the labels that may be
    there. If nothing flows into it yet, it prints as its upper bound, the
    labels that are handled, so that the scrutinee of a case on 'a and 'b
    reads as 'a | 'b; and if that is unbounded too, as a variable. *)
-let to_scheme t =
+type snapshot = {
+  scheme : Scheme.t;
+  rigid_types : (int * string) list;
+  (* Named rigid rows only: an anonymous one prints like a row that occurs
+     once. *)
+  rigid_rows : (int * string) list;
+}
+
+let snapshot t =
   let lacks = Hashtbl.create 8 in
+  let rigid_types = ref [] and rigid_rows = ref [] in
   let rec convert t =
     match repr t with
     | Num -> Scheme.Num
@@ -154,13 +199,36 @@ let to_scheme t =
          | Closed -> Scheme.Record (fields, Scheme.Closed)
          | Row_var r ->
              Hashtbl.replace lacks r.row_id (Names.elements r.lacks);
-             Scheme.Record (fields, Scheme.Row_var r.row_id))
+             Scheme.Record (fields, Scheme.Row_var r.row_id)
+         | Rigid_row r ->
+             Hashtbl.replace lacks r.rigid_row_id (Names.elements r.rigid_lacks);
+             Option.iter (fun name -> rigid_rows := (r.rigid_row_id, name) :: !rigid_rows) r.rigid_row_name;
+             Scheme.Record (fields, Scheme.Row_var r.rigid_row_id))
     | Function (params, result) ->
         let params = List.map convert params in
         Scheme.Function (params, convert result)
     | Var v -> Scheme.Var v.id
+    | Rigid r ->
+        rigid_types := (r.rigid_id, r.rigid_name) :: !rigid_types;
+        Scheme.Var r.rigid_id
   in
   let body = convert t in
-  { Scheme.body; lacks = List.sort compare (List.of_seq (Hashtbl.to_seq lacks)) }
+  {
+    scheme = { Scheme.body; lacks = List.sort compare (List.of_seq (Hashtbl.to_seq lacks)) };
+    rigid_types = !rigid_types;
+    rigid_rows = !rigid_rows;
+  }
 
-let to_string t = Scheme.to_string (to_scheme t)
+let to_scheme t = (snapshot t).scheme
+
+(* Prints snapshots with one naming, so that an error message can show an
+   expected and an actual type in which ?X is the same variable. *)
+let strings_of_snapshots snapshots =
+  let rigid_types = List.concat_map (fun s -> s.rigid_types) snapshots in
+  let rigid_rows = List.concat_map (fun s -> s.rigid_rows) snapshots in
+  Scheme.to_strings
+    ~type_name:(fun id -> List.assoc_opt id rigid_types)
+    ~row_name:(fun id -> List.assoc_opt id rigid_rows)
+    (List.map (fun s -> s.scheme) snapshots)
+
+let to_string t = List.hd (strings_of_snapshots [ snapshot t ])

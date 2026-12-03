@@ -123,8 +123,10 @@ let print ~type_var ~row_var root =
    syntax has no way to write them (formal core, section 9.2).
 
    The types share one naming, so that an error message can show an
-   expected and an actual type in which ?X is the same variable. *)
-let to_strings schemes =
+   expected and an actual type in which ?X is the same variable. A
+   variable for which [type_name] or [row_name] gives a name is printed
+   with that name and no "?": a rigid variable, as written in its spec. *)
+let to_strings ?(type_name = fun _ -> None) ?(row_name = fun _ -> None) schemes =
   let row_occurrences = Hashtbl.create 8 in
   let rec count = function
     | Num | String | Never | Labels _ | Var _ -> ()
@@ -154,9 +156,15 @@ let to_strings schemes =
   List.map
     (fun s ->
       print s.body
-        ~type_var:(name type_names type_var_name)
+        ~type_var:(fun id ->
+          match type_name id with
+          | Some n -> n
+          | None -> name type_names type_var_name id)
         ~row_var:(fun r ->
-          if Hashtbl.find row_occurrences r > 1 then name row_names row_var_name r else ""))
+          match row_name r with
+          | Some n -> n
+          | None ->
+              if Hashtbl.find row_occurrences r > 1 then name row_names row_var_name r else ""))
     schemes
 
 let to_string scheme = List.hd (to_strings [ scheme ])
