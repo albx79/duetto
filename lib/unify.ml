@@ -82,6 +82,10 @@ let bind v t =
   if v.level = generic_level then
     invalid_arg "Unify.bind: a generalized variable must be instantiated first";
   (try occurs_adjust (Type_target v) v.level t with Occurs -> fail (Infinite t));
+  (* Merging keeps the empty-list mark (formal core, section 5.3). *)
+  (match t with
+   | Var u when v.empty_origin -> u.empty_origin <- true
+   | _ -> ());
   v.link <- Some t
 
 let field_names fields = Names.of_list (List.map fst fields)

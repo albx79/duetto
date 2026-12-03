@@ -207,7 +207,7 @@ let () =
    | _ -> fail "list elements and record fields keep the polarity" "  unexpected shape");
 
   (* The flipped copy, for checking a field against its own signature. *)
-  let params, result = parts (inst ~polarity:Duetto.Infer.Negative (S.Function ([ ab ], S.Labels [ "c" ]))) in
+  let params, result = parts (inst ~polarity:Duetto.Ty.Negative (S.Function ([ ab ], S.Labels [ "c" ]))) in
   check_bounds "fresh⁻: a parameter is a source" (List.hd params) ([ "a"; "b" ], None);
   check_bounds "fresh⁻: a result is a sink" result ([], Some [ "c" ]);
 

@@ -47,6 +47,10 @@ and tvar = {
   id : int;
   mutable level : int;
   mutable link : ty option;
+  (* Set on the element type of an empty list literal, and kept when
+     variables merge: a spec that only ever observes an empty list there
+     gets Never (formal core, section 5.3). *)
+  mutable empty_origin : bool;
 }
 
 and row =
@@ -104,7 +108,10 @@ let fresh_id () =
   incr next_id;
   id
 
-let fresh_var ~level = Var { id = fresh_id (); level; link = None }
+let fresh_var ~level = Var { id = fresh_id (); level; link = None; empty_origin = false }
+
+(* The element type of an empty list literal. *)
+let fresh_empty_origin_var ~level = Var { id = fresh_id (); level; link = None; empty_origin = true }
 
 let fresh_row ~level ~lacks =
   Row_var { row_id = fresh_id (); row_level = level; lacks; row_link = None }
@@ -141,6 +148,17 @@ let upper_bound l =
   | [] -> None
   | (first, _) :: rest ->
       Some (List.filter (fun label -> List.for_all (fun (set, _) -> List.mem label set) rest) first)
+
+(* Where a position sits in a type (formal core, section 3.2): positive
+   where values come out, negative where they go in. Function parameters
+   flip it; list elements, record fields and results keep it. *)
+type polarity =
+  | Positive
+  | Negative
+
+let flip = function
+  | Positive -> Negative
+  | Negative -> Positive
 
 (* Follows the links of a type variable to the type it stands for. Long
    chains are shortened, so that later calls are fast. *)

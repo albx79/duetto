@@ -33,17 +33,6 @@ let position (loc : Ast.location) = loc.start_pos
 
 let unit = Record ([], Closed)
 
-(* Where a position sits in a type (formal core, section 3.2): positive
-   where values come out, negative where they go in. Function parameters
-   flip it; list elements, record fields and results keep it. *)
-type polarity =
-  | Positive
-  | Negative
-
-let flip = function
-  | Positive -> Negative
-  | Negative -> Positive
-
 (* A fresh copy of the signature of [name], used at [origin]: each
    generalization variable becomes a fresh flexible one, and each row
    variable a fresh row with its lacks set (formal core, section 3.3).
@@ -136,7 +125,7 @@ let instantiate_local level t =
         (match Hashtbl.find_opt types v.id with
          | Some t -> t
          | None ->
-             let t = fresh_var ~level in
+             let t = if v.empty_origin then fresh_empty_origin_var ~level else fresh_var ~level in
              Hashtbl.add types v.id t;
              t)
     | Var _ as t -> t
@@ -304,7 +293,13 @@ let rec infer env (e : Core.expr) : ty =
   | Core.Builtin b ->
       instantiate ~origin:(position e.loc) ~name:(Builtins.to_string b) env.level (Builtins.scheme b)
   | Core.List items ->
-      let element = fresh_var ~level:env.level in
+      (* An empty list's element type is marked: a spec that only observes
+         an empty list there gets Never (formal core, section 5.3). *)
+      let element =
+        match items with
+        | [] -> fresh_empty_origin_var ~level:env.level
+        | _ -> fresh_var ~level:env.level
+      in
       List.iter
         (fun (item : Core.expr) ->
           let t = infer env item in
