@@ -22,6 +22,7 @@
  (synopsis "spec and production in two voices")
  (description "An experimental programming language where specs define interfaces and check their conformance.")
  (depends
+  (alcotest :with-test)
   (ocaml
    (>= 4.14))
   ; menhir's own package requires menhirLib {= version}, and the generated

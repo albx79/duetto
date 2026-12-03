@@ -356,6 +356,44 @@
         }
       }
     },
+    "codex@latest": {
+      "last_modified": "2026-10-08T19:21:32Z",
+      "resolved": "github:NixOS/nixpkgs/8edc0c72e3a38faf5434e40d1f19431125fe4b30#codex",
+      "source": "devbox-search",
+      "version": "0.161.0",
+      "systems": {
+        "aarch64-darwin": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/gfigf40x104bxj485jwflb6bg8gc8mls-codex-0.161.0",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/gfigf40x104bxj485jwflb6bg8gc8mls-codex-0.161.0"
+        },
+        "aarch64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/qcwpjs8z8grj5hk9bk4x5iv85q595c2j-codex-0.161.0",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/qcwpjs8z8grj5hk9bk4x5iv85q595c2j-codex-0.161.0"
+        },
+        "x86_64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/x83jfii8339k38mbpbbkidnxdfijj8c9-codex-0.161.0",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/x83jfii8339k38mbpbbkidnxdfijj8c9-codex-0.161.0"
+        }
+      }
+    },
     "coreutils@latest": {
       "last_modified": "2026-10-08T19:21:32Z",
       "resolved": "github:NixOS/nixpkgs/8edc0c72e3a38faf5434e40d1f19431125fe4b30#coreutils",

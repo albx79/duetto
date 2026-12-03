@@ -1,41 +1,27 @@
 module S = Duetto.Scheme
 open S
 
-let failures = ref 0
+let test name f = Alcotest.test_case name `Quick f
 
-let fail name fmt =
-  incr failures;
-  Printf.printf ("FAIL %s\n" ^^ fmt ^^ "\n") name
-
-(* A printed signature must also be valid Duetto type syntax (spec, section
-   12.5): it must parse as the body of a public type entry. *)
-let check_parses name printed =
-  let src = "T: " ^ printed in
-  match Duetto.Parse.parse_unit (Lexing.from_string src) with
-  | _ -> ()
-  | exception Duetto.Diagnostic.Error e ->
-      fail name "  printed %s, which does not parse: %s" printed
-        (Duetto.Diagnostic.string_of_error e)
-
+(* A printed signature must also parse as a public type entry. *)
 let check name ty expected =
-  let actual = to_string (of_ty ty) in
-  if actual <> expected then
-    fail name "  expected: %s\n  actual:   %s" expected actual
-  else check_parses name actual
+  test name (fun () ->
+    let actual = to_string (of_ty ty) in
+    Alcotest.(check string) "signature" expected actual;
+    match Duetto.Parse.parse_unit (Lexing.from_string ("T: " ^ actual)) with
+    | _ -> ()
+    | exception Duetto.Diagnostic.Error e ->
+        Alcotest.failf "printed signature does not parse: %s" (Duetto.Diagnostic.string_of_error e))
 
 let check_lacks name ty expected =
-  let actual = (of_ty ty).lacks in
-  if actual <> expected then
-    let show l =
-      String.concat "; "
-        (List.map (fun (r, fs) -> Printf.sprintf "%d lacks %s" r (String.concat "," fs)) l)
-    in
-    fail name "  expected: %s\n  actual:   %s" (show expected) (show actual)
+  test name (fun () ->
+    Alcotest.(check (list (pair int (list string)))) "lacks" expected (of_ty ty).lacks)
 
 let unit = Record ([], Closed)
 let fn params result = Function (params, result)
 
 let () =
+  let cases = [
   check "Num" Num "Num";
   check "String" String "String";
   check "Never" Never "Never";
@@ -94,4 +80,5 @@ let () =
        (Record ([], Row_var 1)))
     [ (0, ["a"; "b"]); (1, []) ];
 
-  if !failures > 0 then exit 1 else print_endline "scheme tests passed"
+  ] in
+  Alcotest.run "scheme" [ ("scheme", cases) ]

@@ -1,8 +1,4 @@
-let failures = ref 0
-
-let fail name fmt =
-  incr failures;
-  Printf.printf ("FAIL %s\n" ^^ fmt ^^ "\n") name
+let test name f = Alcotest.test_case name `Quick f
 
 (* Infers the type of [src] as the value of a binding "e = src". Until
    structs are typed (3e), the expression may use only its own parameters
@@ -14,18 +10,20 @@ let infer src =
   | _ -> invalid_arg "infer: expected one binding"
 
 let check name src expected =
-  match infer src with
-  | actual -> if actual <> expected then fail name "  expected: %s\n  actual:   %s" expected actual
-  | exception Duetto.Diagnostic.Error e ->
-      fail name "  expected: %s\n  actual error: %s" expected (Duetto.Diagnostic.string_of_error e)
+  test name (fun () ->
+    match infer src with
+    | actual -> Alcotest.(check string) name expected actual
+    | exception Duetto.Diagnostic.Error e ->
+        Alcotest.failf "expected: %s\nactual error: %s" expected (Duetto.Diagnostic.string_of_error e) )
 
 (* Positions count from "e = ", so the source starts at column 5. *)
 let check_error name src expected =
-  match infer src with
-  | actual -> fail name "  expected error: %s\n  actual type: %s" expected actual
-  | exception Duetto.Diagnostic.Error e ->
-      let actual = Duetto.Diagnostic.string_of_error e in
-      if actual <> expected then fail name "  expected error: %s\n  actual error:   %s" expected actual
+  test name (fun () ->
+    match infer src with
+    | actual -> Alcotest.failf "expected error: %s\nactual type: %s" expected actual
+    | exception Duetto.Diagnostic.Error e ->
+        let actual = Duetto.Diagnostic.string_of_error e in
+        Alcotest.(check string) name expected actual )
 
 (* Infers the types of a file's locals, written "name: type" in source
    order and separated by "; ". *)
@@ -38,28 +36,47 @@ let infer_file src =
     List.map Duetto.Diagnostic.string_of_warning warnings )
 
 let check_file name src expected =
-  match infer_file src with
-  | actual, _ -> if actual <> expected then fail name "  expected: %s\n  actual:   %s" expected actual
-  | exception Duetto.Diagnostic.Error e ->
-      fail name "  expected: %s\n  actual error: %s" expected (Duetto.Diagnostic.string_of_error e)
+  test name (fun () ->
+    match infer_file src with
+    | actual, _ -> Alcotest.(check string) name expected actual
+    | exception Duetto.Diagnostic.Error e ->
+        Alcotest.failf "expected: %s\nactual error: %s" expected (Duetto.Diagnostic.string_of_error e) )
 
 let check_file_error name src expected =
-  match infer_file src with
-  | actual, _ -> fail name "  expected error: %s\n  actual: %s" expected actual
-  | exception Duetto.Diagnostic.Error e ->
-      let actual = Duetto.Diagnostic.string_of_error e in
-      if actual <> expected then fail name "  expected error: %s\n  actual error:   %s" expected actual
+  test name (fun () ->
+    match infer_file src with
+    | actual, _ -> Alcotest.failf "expected error: %s\nactual: %s" expected actual
+    | exception Duetto.Diagnostic.Error e ->
+        let actual = Duetto.Diagnostic.string_of_error e in
+        Alcotest.(check string) name expected actual )
 
 let check_warnings name src expected =
-  match infer_file src with
-  | _, actual ->
-      if actual <> expected then
-        fail name "  expected: [%s]\n  actual:   [%s]" (String.concat "; " expected)
-          (String.concat "; " actual)
-  | exception Duetto.Diagnostic.Error e ->
-      fail name "  expected success\n  actual error: %s" (Duetto.Diagnostic.string_of_error e)
+  test name (fun () ->
+    match infer_file src with
+    | _, actual ->
+        Alcotest.(check (list string)) name expected actual
+    | exception Duetto.Diagnostic.Error e ->
+        Alcotest.failf "expected success\nactual error: %s" (Duetto.Diagnostic.string_of_error e) )
+
+module Polarity = struct
+  module S = Duetto.Scheme
+  module T = Duetto.Ty
+  let origin = { Duetto.Position.filename = ""; line = 1; column = 1 }
+  let inst ?polarity ty = Duetto.Infer.instantiate ?polarity ~origin ~name:"f" 0 (S.of_ty ty)
+  let bounds t = match T.repr t with
+    | T.Labels l -> (T.lower_bound l, T.upper_bound l)
+    | _ -> invalid_arg "bounds: not a label set"
+  let parts t = match T.repr t with
+    | T.Function (params, result) -> (params, result)
+    | _ -> invalid_arg "parts: not a function"
+  let check_bounds name t expected =
+    Alcotest.(check (pair (list string) (option (list string)))) name expected (bounds t)
+  let unit = S.Record ([], S.Closed)
+  let ab = S.Labels [ "a"; "b" ]
+end
 
 let () =
+  let cases = [
   check "number" "1" "Num";
   check "string" "\"a\"" "String";
   check "list" "[1, 2]" "[Num]";
@@ -166,71 +183,62 @@ let () =
     "r = { id: x -> x, g = y -> id(y), a: g(1), b: g(\"s\") }"
     "The expression at :1:49 has type String, but Num is expected";
 
-  (* ---- Freshening by polarity (formal core, section 3.2) ---- *)
-  let module S = Duetto.Scheme in
-  let module T = Duetto.Ty in
-  let origin = { Duetto.Position.filename = ""; line = 1; column = 1 } in
-  let inst ?polarity ty = Duetto.Infer.instantiate ?polarity ~origin ~name:"f" 0 (S.of_ty ty) in
-  let bounds t =
-    match T.repr t with
-    | T.Labels l -> (T.lower_bound l, T.upper_bound l)
-    | _ -> invalid_arg "bounds: not a label set"
-  in
-  let parts t =
-    match T.repr t with
-    | T.Function (params, result) -> (params, result)
-    | _ -> invalid_arg "parts: not a function"
-  in
-  let check_bounds name t expected =
-    let show (lower, upper) =
-      Printf.sprintf "lower [%s], upper %s" (String.concat "; " lower)
-        (match upper with None -> "any" | Some u -> "[" ^ String.concat "; " u ^ "]")
-    in
-    let actual = bounds t in
-    if actual <> expected then fail name "  expected: %s\n  actual:   %s" (show expected) (show actual)
-  in
-  let unit = S.Record ([], S.Closed) in
-  let ab = S.Labels [ "a"; "b" ] in
-
-  check_bounds "a result is a source: its labels are the lower bound"
-    (snd (parts (inst (S.Function ([ unit ], ab))))) ([ "a"; "b" ], None);
-  check_bounds "a parameter is a sink: its labels are the upper bound"
-    (List.hd (fst (parts (inst (S.Function ([ ab ], S.Num)))))) ([], Some [ "a"; "b" ]);
-  let callback = List.hd (fst (parts (inst (S.Function ([ S.Function ([ ab ], S.Num) ], S.Num))))) in
-  check_bounds "a callback's parameter flips back to a source"
-    (List.hd (fst (parts callback))) ([ "a"; "b" ], None);
-  let callback = List.hd (fst (parts (inst (S.Function ([ S.Function ([ S.Num ], ab) ], S.Num))))) in
-  check_bounds "a callback's result is a sink" (snd (parts callback)) ([], Some [ "a"; "b" ]);
-  (match T.repr (List.hd (fst (parts (inst (S.Function ([ S.Record ([ ("f", S.List ab) ], S.Closed) ], S.Num)))))) with
-   | T.Record ([ (_, T.List l) ], _) ->
-       check_bounds "list elements and record fields keep the polarity" l ([], Some [ "a"; "b" ])
-   | _ -> fail "list elements and record fields keep the polarity" "  unexpected shape");
-
-  (* The flipped copy, for checking a field against its own signature. *)
-  let params, result = parts (inst ~polarity:Duetto.Ty.Negative (S.Function ([ ab ], S.Labels [ "c" ]))) in
-  check_bounds "fresh⁻: a parameter is a source" (List.hd params) ([ "a"; "b" ], None);
-  check_bounds "fresh⁻: a result is a sink" result ([], Some [ "c" ]);
-
-  (* A sink remembers whose signature restricts it, for messages. *)
-  (match T.repr (List.hd (fst (parts (inst (S.Function ([ ab ], S.Num)))))) with
-   | T.Labels l ->
-       (match (T.label_repr l).upper with
-        | [ (_, { T.signature = Some "f"; _ }) ] -> ()
-        | _ -> fail "a sink names its signature" "  wrong handler")
-   | _ -> fail "a sink names its signature" "  not a label set");
-
-  (* Never: a source of no values fits any type; a sink stays Never. *)
-  let _, result = parts (inst (S.Function ([ unit ], S.List S.Never))) in
-  if T.to_string result <> "[?X]" then fail "Never in a result becomes a variable" "  %s" (T.to_string result);
-  let params, _ = parts (inst (S.Function ([ S.Never ], S.Num))) in
-  if T.to_string (List.hd params) <> "Never" then
-    fail "Never in a parameter stays Never" "  %s" (T.to_string (List.hd params));
-
-  (* One generalization variable is one variable, at any polarity. *)
-  let params, result = parts (inst (S.Function ([ S.Var 0 ], S.Var 0))) in
-  Duetto.Unify.unify (List.hd params) T.Num;
-  if T.to_string result <> "Num" then fail "a variable is shared" "  %s" (T.to_string result);
-
+    test "a result is a source: its labels are the lower bound" (fun () ->
+      let open Polarity in
+      check_bounds "a result is a source: its labels are the lower bound"
+          (snd (parts (inst (S.Function ([ unit ], ab))))) ([ "a"; "b" ], None));
+    test "a parameter is a sink: its labels are the upper bound" (fun () ->
+      let open Polarity in
+      check_bounds "a parameter is a sink: its labels are the upper bound"
+          (List.hd (fst (parts (inst (S.Function ([ ab ], S.Num)))))) ([], Some [ "a"; "b" ]));
+    test "a callback's parameter flips back to a source" (fun () ->
+      let open Polarity in
+      let callback = List.hd (fst (parts (inst (S.Function ([ S.Function ([ ab ], S.Num) ], S.Num))))) in
+      check_bounds "a callback's parameter flips back to a source"
+          (List.hd (fst (parts callback))) ([ "a"; "b" ], None));
+    test "a callback's result is a sink" (fun () ->
+      let open Polarity in
+      let callback = List.hd (fst (parts (inst (S.Function ([ S.Function ([ S.Num ], ab) ], S.Num))))) in
+      check_bounds "a callback's result is a sink" (snd (parts callback)) ([], Some [ "a"; "b" ]));
+    test "list elements and record fields keep the polarity" (fun () ->
+      let open Polarity in
+      (match T.repr (List.hd (fst (parts (inst (S.Function ([ S.Record ([ ("f", S.List ab) ], S.Closed) ], S.Num)))))) with
+         | T.Record ([ (_, T.List l) ], _) ->
+             check_bounds "list elements and record fields keep the polarity" l ([], Some [ "a"; "b" ])
+         | _ -> Alcotest.fail "unexpected shape"));
+    test "fresh⁻: a parameter is a source" (fun () ->
+      let open Polarity in
+      (* The flipped copy, for checking a field against its own signature. *)
+      let params, _ = parts (inst ~polarity:Duetto.Ty.Negative (S.Function ([ ab ], S.Labels [ "c" ]))) in
+      check_bounds "fresh⁻: a parameter is a source" (List.hd params) ([ "a"; "b" ], None));
+    test "fresh⁻: a result is a sink" (fun () ->
+      let open Polarity in
+      let _, result = parts (inst ~polarity:Duetto.Ty.Negative (S.Function ([ ab ], S.Labels [ "c" ]))) in
+      check_bounds "fresh⁻: a result is a sink" result ([], Some [ "c" ]));
+    test "a sink names its signature" (fun () ->
+      let open Polarity in
+      (* A sink remembers whose signature restricts it, for messages. *)
+      (match T.repr (List.hd (fst (parts (inst (S.Function ([ ab ], S.Num)))))) with
+         | T.Labels l ->
+             (match (T.label_repr l).upper with
+              | [ (_, { T.signature = Some "f"; _ }) ] -> ()
+              | _ -> Alcotest.fail "wrong handler")
+         | _ -> Alcotest.fail "not a label set"));
+    test "Never in a result becomes a variable" (fun () ->
+      let open Polarity in
+      (* Never: a source of no values fits any type; a sink stays Never. *)
+      let _, result = parts (inst (S.Function ([ unit ], S.List S.Never))) in
+      Alcotest.(check string) "result" "[?X]" (T.to_string result));
+    test "Never in a parameter stays Never" (fun () ->
+      let open Polarity in
+      let params, _ = parts (inst (S.Function ([ S.Never ], S.Num))) in
+      Alcotest.(check string) "parameter" "Never" (T.to_string (List.hd params)));
+    test "a variable is shared" (fun () ->
+      let open Polarity in
+      (* One generalization variable is one variable, at any polarity. *)
+      let params, result = parts (inst (S.Function ([ S.Var 0 ], S.Var 0))) in
+      Duetto.Unify.unify (List.hd params) T.Num;
+      Alcotest.(check string) "result" "Num" (T.to_string result));
   (* ---- Labels, == and case (formal core, sections 3.1 and 3.2) ---- *)
   check "a label" "'a" "'a";
   check "a list of labels" "['a, 'b]" "['a | 'b]";
@@ -275,4 +283,5 @@ let () =
     "f = x -> case x { 'a -> 1, 'b -> 2 }, n = f('a) + f('b)" [];
   check_warnings "no warning when nothing reaches the case" "f = x -> case x { 'a -> 1, 'b -> 2 }" [];
 
-  if !failures > 0 then exit 1 else print_endline "infer tests passed"
+  ] in
+  Alcotest.run "infer" [ ("infer", cases) ]

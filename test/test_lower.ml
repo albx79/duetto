@@ -1,37 +1,23 @@
-let failures = ref 0
-
-let fail name fmt =
-  incr failures;
-  Printf.printf ("FAIL %s\n" ^^ fmt ^^ "\n") name
-
+let test name f = Alcotest.test_case name `Quick f
 let lower src = Duetto.Lower.file (Duetto.Parse.parse (Lexing.from_string src))
 
-(* Lowering must succeed, and its debug rendering must be [expected]. *)
 let check name src expected =
-  match lower src with
-  | (core, _) ->
-      let actual = Duetto.Core.to_string core in
-      if actual <> expected then fail name "  expected: %s\n  actual:   %s" expected actual
-  | exception Duetto.Diagnostic.Error e ->
-      fail name "  expected success\n  actual error: %s" (Duetto.Diagnostic.string_of_error e)
+  test name (fun () ->
+    match lower src with
+    | core, _ -> Alcotest.(check string) "core" expected (Duetto.Core.to_string core)
+    | exception Duetto.Diagnostic.Error e -> Alcotest.failf "unexpected error: %s" (Duetto.Diagnostic.string_of_error e))
 
 let check_error name src expected =
-  match lower src with
-  | _ -> fail name "  expected error: %s\n  actual: success" expected
-  | exception Duetto.Diagnostic.Error e ->
-      let actual = Duetto.Diagnostic.string_of_error e in
-      if actual <> expected then
-        fail name "  expected error: %s\n  actual error:   %s" expected actual
+  test name (fun () ->
+    match lower src with
+    | _ -> Alcotest.fail "expected an error"
+    | exception Duetto.Diagnostic.Error e -> Alcotest.(check string) "error" expected (Duetto.Diagnostic.string_of_error e))
 
 let check_warnings name src expected =
-  match lower src with
-  | (_, warnings) ->
-      let actual = List.map Duetto.Diagnostic.string_of_warning warnings in
-      if actual <> expected then
-        fail name "  expected: [%s]\n  actual:   [%s]"
-          (String.concat "; " expected) (String.concat "; " actual)
-  | exception Duetto.Diagnostic.Error e ->
-      fail name "  expected success\n  actual error: %s" (Duetto.Diagnostic.string_of_error e)
+  test name (fun () ->
+    match lower src with
+    | _, warnings -> Alcotest.(check (list string)) "warnings" expected (List.map Duetto.Diagnostic.string_of_warning warnings)
+    | exception Duetto.Diagnostic.Error e -> Alcotest.failf "unexpected error: %s" (Duetto.Diagnostic.string_of_error e))
 
 let not_supported feature position =
   Printf.sprintf "%s, at %s, is not supported by the type checker yet" feature position
@@ -39,22 +25,28 @@ let not_supported feature position =
 (* Files under examples/, passed as arguments by test/dune. *)
 let check_example path =
   let ic = open_in_bin path in
-  let src = really_input_string ic (in_channel_length ic) in
-  close_in ic;
+  let src =
+    Fun.protect ~finally:(fun () -> close_in_noerr ic)
+      (fun () -> really_input_string ic (in_channel_length ic))
+  in
   let lexbuf = Lexing.from_string src in
   Lexing.set_filename lexbuf path;
   match Duetto.Lower.file (Duetto.Parse.parse lexbuf) with
   | (_, []) -> ()
   | (_, warnings) ->
-      fail path "  expected no warnings\n  actual: %s"
+      Alcotest.failf "expected no warnings\nactual: %s"
         (String.concat "; " (List.map Duetto.Diagnostic.string_of_warning warnings))
   | exception Duetto.Diagnostic.Error e ->
-      fail path "  expected success\n  actual error: %s" (Duetto.Diagnostic.string_of_error e)
+      Alcotest.failf "expected success\nactual error: %s" (Duetto.Diagnostic.string_of_error e)
+
 
 let () =
-  let examples = Array.to_list Sys.argv |> List.tl |> List.sort compare in
-  if examples = [] then fail "examples" "  no example files were passed";
-  List.iter check_example examples;
+  let examples, argv = Test_support.Fixture_args.arguments () in
+  let fixtures = match examples with
+    | [] -> [test "examples exist" (fun () -> Alcotest.fail "no example files were passed")]
+    | paths -> List.map (fun path -> test path (fun () -> check_example path)) paths
+  in
+  let cases = [
 
   (* Operators become calls of built-ins (formal core, section 2.2). *)
   check "arithmetic" "x = 1 + 2 * 3" "x#0 = %+(1, %*(2, 3))";
@@ -155,4 +147,5 @@ let () =
   check_error "some inside an expression" "spec s { x = [some(Num)] }"
     (not_supported "'some' other than as the whole value of a spec local" ":1:15");
 
-  if !failures > 0 then exit 1 else print_endline "lower tests passed"
+  ] in
+  Alcotest.run ~argv "lower" [ ("lower", fixtures @ cases) ]

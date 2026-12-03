@@ -1,7 +1,11 @@
+(library
+ (name test_support)
+ (modules fixture_args))
+
 (test
  (name test_lexer)
  (modules test_lexer)
- (libraries duetto))
+ (libraries duetto alcotest))
 
 ; The files that must parse are passed as arguments: the glob is evaluated
 ; on the source tree, so a deleted file is not checked from a stale copy
@@ -12,38 +16,38 @@
  (deps
   (glob_files duetto/*.duetto))
  (action
-  (run %{test} %{deps}))
- (libraries duetto))
+  (run %{test} --fixtures %{deps}))
+ (libraries duetto alcotest test_support))
 
  (test
   (name test_num)
   (modules test_num)
-  (libraries duetto))
+  (libraries duetto alcotest))
 
 (test
  (name test_scheme)
  (modules test_scheme)
- (libraries duetto))
+ (libraries duetto alcotest))
 
 (test
  (name test_ty)
  (modules test_ty)
- (libraries duetto))
+ (libraries duetto alcotest))
 
 (test
  (name test_unify)
  (modules test_unify)
- (libraries duetto))
+ (libraries duetto alcotest))
 
 (test
  (name test_infer)
  (modules test_infer)
- (libraries duetto))
+ (libraries duetto alcotest))
 
 (test
  (name test_usage)
  (modules test_usage)
- (libraries duetto))
+ (libraries duetto alcotest))
 
 ; Every example must parse and lower without warnings; as for test_parser,
 ; the files are passed as arguments.
@@ -53,5 +57,5 @@
  (deps
   (glob_files ../examples/*.duetto))
  (action
-  (run %{test} %{deps}))
- (libraries duetto))
+  (run %{test} --fixtures %{deps}))
+ (libraries duetto alcotest test_support))

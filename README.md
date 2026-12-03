@@ -80,7 +80,15 @@ dune test                         # run all the tests
 dune exec duetto < file.duetto    # parse a file and run the toy evaluator
 ```
 
-The tests are in `test/`:
+The OCaml tests use Alcotest, which is installed as a test-only dependency.
+Individual suites accept Alcotest commands such as `list` and `test`. For
+fixture suites, pass paths before `--`, for example:
+
+```sh
+dune exec test/test_parser.exe -- --fixtures test/duetto/accepted-specs.duetto -- list
+```
+
+The suites are in `test/`:
 
 - `test_lexer.ml` and `test_parser.ml` check tokens, syntax trees and error
   messages, and every file under `test/duetto/` must parse.
@@ -90,6 +98,8 @@ The tests are in `test/`:
 - `test_scheme.ml` checks how signatures are printed.
 - `test_lower.ml` checks lowering to the formal core, and every file under
   `examples/` must lower without errors or warnings.
+- `test_ty.ml`, `test_unify.ml`, `test_infer.ml`, and `test_usage.ml` check
+  types, unification, inference, and usage.
 
 ### Editor support
 

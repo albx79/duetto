@@ -33,7 +33,7 @@ let tokens src =
   in
   go []
 
-let failures = ref 0
+let test name f = Alcotest.test_case name `Quick f
 
 (* An expected SPEC token, written as its title reads, with backticks around
    marks. Tokens are compared through [show], which ignores positions, and a
@@ -42,28 +42,21 @@ let spec title =
   SPEC [ (Duetto.Spec_title.Text title, Lexing.dummy_pos, Lexing.dummy_pos) ]
 
 let check name src expected =
-  let actual = tokens src in
-  if List.map show actual <> List.map show expected then begin
-    incr failures;
-    Printf.printf "FAIL %s\n  expected: %s\n  actual:   %s\n" name
-      (String.concat " " (List.map show expected))
-      (String.concat " " (List.map show actual))
-  end
+  test name (fun () ->
+    let actual = tokens src |> List.map show in
+    let expected = List.map show expected in
+    Alcotest.(check (list string)) "tokens" expected actual)
 
 let check_error name src expected =
-  match tokens src with
-  | _ ->
-      incr failures;
-      Printf.printf "FAIL %s: expected a lexical error\n" name
-  | exception Duetto.Diagnostic.Error e ->
-      let actual = Duetto.Diagnostic.string_of_error e in
-      if actual <> expected then begin
-        incr failures;
-        Printf.printf "FAIL %s\n  expected: %s\n  actual:   %s\n" name
-          expected actual
-      end
+  test name (fun () ->
+    match tokens src with
+    | _ -> Alcotest.fail "expected a lexical error"
+    | exception Duetto.Diagnostic.Error e ->
+        Alcotest.(check string) "lexical error" expected
+          (Duetto.Diagnostic.string_of_error e))
 
 let () =
+  let cases = [
   check "literals" {|42 "Hello, Ada" 'true|}
     [ NUM "42"; STRING "Hello, Ada"; LABEL "true" ];
   check "string escapes" {|"a\"b\\c\nd\te"|} [ STRING "a\"b\\c\nd\te" ];
@@ -251,4 +244,5 @@ let () =
   check_error "mark position on a later line" "spec laws\n  of `bad` {}"
     "The mark `bad` at :2:6 is not an interface name: a mark is a type name, such as `Ordering` or `m.Ordering`";
 
-  if !failures > 0 then exit 1 else print_endline "lexer tests passed"
+  ] in
+  Alcotest.run "lexer" [ ("lexer", cases) ]

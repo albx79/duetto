@@ -12,6 +12,7 @@ doc: "https://github.com/albx79/duetto/blob/master/doc/SPEC.md"
 bug-reports: "https://github.com/albx79/duetto/issues"
 depends: [
   "dune" {>= "3.23"}
+  "alcotest" {with-test}
   "ocaml" {>= "4.14"}
   "menhir" {build & >= "20260209"}
   "menhirLib" {>= "20260209"}

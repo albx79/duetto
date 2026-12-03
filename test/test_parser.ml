@@ -1,38 +1,27 @@
 module A = Duetto.Ast.Unit
 open A
 
-let failures = ref 0
+let test name f = Alcotest.test_case name `Quick f
 
 let parse_expr src = Duetto.Parse.parse_expr_unit (Lexing.from_string src)
 let parse_file src = Duetto.Parse.parse_unit (Lexing.from_string src)
 
-(* [parse] must succeed and give [expected]. *)
+(* Trees are compared structurally and printed using the AST renderer. *)
 let expect_tree parse name src expected =
-  match parse src with
-  | actual when actual = expected -> ()
-  | actual ->
-      incr failures;
-      Printf.printf "FAIL %s\n  expected: %s\n  actual:   %s\n" name
-        (show_expr expected)
-        (show_expr actual)
-  | exception Duetto.Diagnostic.Error e ->
-      incr failures;
-      Printf.printf "FAIL %s\n  expected parse success\n  actual error: %s\n" name
-        (Duetto.Diagnostic.string_of_error e)
+  test name (fun () ->
+    match parse src with
+    | actual ->
+        let tree = Alcotest.testable (fun ppf t -> Format.pp_print_string ppf (show_expr t)) (=) in
+        Alcotest.check tree "syntax tree" expected actual
+    | exception Duetto.Diagnostic.Error e ->
+        Alcotest.failf "expected parse success; got %s" (Duetto.Diagnostic.string_of_error e))
 
-(* [parse] must fail with the message [expected]. *)
 let expect_error parse name src expected =
-  match parse src with
-  | _ ->
-      incr failures;
-      Printf.printf "FAIL %s\n  expected parse error\n  actual: parse succeeded\n" name
-  | exception Duetto.Diagnostic.Error e ->
-      let actual = Duetto.Diagnostic.string_of_error e in
-      if actual <> expected then begin
-        incr failures;
-        Printf.printf "FAIL %s\n  expected error: %s\n  actual error:   %s\n"
-          name expected actual
-      end
+  test name (fun () ->
+    match parse src with
+    | _ -> Alcotest.fail "expected parse error"
+    | exception Duetto.Diagnostic.Error e ->
+        Alcotest.(check string) "parse error" expected (Duetto.Diagnostic.string_of_error e))
 
 let check = expect_tree parse_expr
 let check_error = expect_error parse_expr
@@ -42,28 +31,30 @@ let check_file_error = expect_error parse_file
 (* Files under test/duetto that must parse. *)
 let check_accepted_file path =
   let ic = open_in_bin path in
-  let src = really_input_string ic (in_channel_length ic) in
-  close_in ic;
+  let src =
+    Fun.protect ~finally:(fun () -> close_in_noerr ic)
+      (fun () -> really_input_string ic (in_channel_length ic))
+  in
   let lexbuf = Lexing.from_string src in
   Lexing.set_filename lexbuf path;
   match Duetto.Parse.parse_unit lexbuf with
   | _ -> ()
   | exception Duetto.Diagnostic.Error e ->
-      incr failures;
-      Printf.printf "FAIL %s\n  expected parse success\n  actual error: %s\n" path
-        (Duetto.Diagnostic.string_of_error e)
+      Alcotest.failf "expected parse success; got %s" (Duetto.Diagnostic.string_of_error e)
 
-(* Every .duetto file in test/duetto: test/dune passes them as arguments.
-   Sorted, so failures are reported in a stable order. *)
-let accepted_files () =
-  Array.to_list Sys.argv |> List.tl |> List.sort compare
+
+let check_keyword_error name src keyword position =
+    expect_error parse_expr name src
+      (Printf.sprintf "'%s' at %s is a keyword and cannot be used as a name" keyword position)
+
 
 let () =
-  (match accepted_files () with
-   | [] ->
-       incr failures;
-       print_endline "FAIL no .duetto files given (check the deps in test/dune)"
-   | paths -> List.iter check_accepted_file paths);
+  let paths, argv = Test_support.Fixture_args.arguments () in
+  let fixtures = match paths with
+    | [] -> [test "fixture files are present" (fun () -> Alcotest.fail "no .duetto files given (check test/dune)")]
+    | paths -> List.map (fun path -> test path (fun () -> check_accepted_file path)) paths
+  in
+  let cases = [
 
   (* Records, blocks, spec bodies and files allow different entries
      (spec, sections 3.2 and 3.3). *)
@@ -341,10 +332,6 @@ let () =
   check_error "double is a keyword" "{ double = 1 }"
     "'double' at :1:3 is a keyword and cannot be used as a name";
   (* A keyword where a name belongs (spec, section 3.8). *)
-  let check_keyword_error name src keyword position =
-    expect_error parse_expr name src
-      (Printf.sprintf "'%s' at %s is a keyword and cannot be used as a name" keyword position)
-  in
   check_keyword_error "keyword as a local" "{ double = 1 }" "double" ":1:3";
   check_keyword_error "keyword as a field" "{ case: 1 }" "case" ":1:3";
   check_keyword_error "keyword as a punned field" "{ every, x }" "every" ":1:3";
@@ -954,4 +941,5 @@ let () =
   check_error "type fields require lowercase names" "some({ Name: Int })"
     "Unexpected token 'Name' at :1:8";
 
-  if !failures > 0 then exit 1 else print_endline "parser tests passed"
+  ] in
+  Alcotest.run ~argv "parser" [ ("parser", fixtures @ cases) ]

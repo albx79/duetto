@@ -27,7 +27,8 @@
     "gmp": {
       "version": "latest",
       "outputs": ["out", "dev"]
-    }
+    },
+    "codex": "latest"
   },
   "shell": {
     "init_hook": [
@@ -36,7 +37,7 @@
       "eval \"$(opam env --switch=\"$DEVBOX_PROJECT_ROOT\" --set-switch)\""
     ],
     "scripts": {
-      "setup": ["opam install . --deps-only --with-test --no-depexts"],
+      "setup":  ["opam install . --deps-only --with-test --no-depexts"],
       "test":   ["opam exec -- dune test"],
       "build":  ["opam exec -- dune build"],
       "duetto": ["opam exec -- dune exec duetto"],
