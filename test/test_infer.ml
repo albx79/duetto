@@ -31,22 +31,33 @@ let check_error name src expected =
    order and separated by "; ". *)
 let infer_file src =
   let core, _ = Duetto.Lower.file (Duetto.Parse.parse (Lexing.from_string src)) in
-  Duetto.Infer.file core
-  |> List.map (fun ((v : Duetto.Core.var), t) -> v.name ^ ": " ^ Duetto.Ty.to_string t)
-  |> String.concat "; "
+  let types, warnings = Duetto.Infer.file core in
+  ( types
+    |> List.map (fun ((v : Duetto.Core.var), t) -> v.name ^ ": " ^ Duetto.Ty.to_string t)
+    |> String.concat "; ",
+    List.map Duetto.Diagnostic.string_of_warning warnings )
 
 let check_file name src expected =
   match infer_file src with
-  | actual -> if actual <> expected then fail name "  expected: %s\n  actual:   %s" expected actual
+  | actual, _ -> if actual <> expected then fail name "  expected: %s\n  actual:   %s" expected actual
   | exception Duetto.Diagnostic.Error e ->
       fail name "  expected: %s\n  actual error: %s" expected (Duetto.Diagnostic.string_of_error e)
 
 let check_file_error name src expected =
   match infer_file src with
-  | actual -> fail name "  expected error: %s\n  actual: %s" expected actual
+  | actual, _ -> fail name "  expected error: %s\n  actual: %s" expected actual
   | exception Duetto.Diagnostic.Error e ->
       let actual = Duetto.Diagnostic.string_of_error e in
       if actual <> expected then fail name "  expected error: %s\n  actual error:   %s" expected actual
+
+let check_warnings name src expected =
+  match infer_file src with
+  | _, actual ->
+      if actual <> expected then
+        fail name "  expected: [%s]\n  actual:   [%s]" (String.concat "; " expected)
+          (String.concat "; " actual)
+  | exception Duetto.Diagnostic.Error e ->
+      fail name "  expected success\n  actual error: %s" (Duetto.Diagnostic.string_of_error e)
 
 let () =
   check "number" "1" "Num";
@@ -219,5 +230,49 @@ let () =
   let params, result = parts (inst (S.Function ([ S.Var 0 ], S.Var 0))) in
   Duetto.Unify.unify (List.hd params) T.Num;
   if T.to_string result <> "Num" then fail "a variable is shared" "  %s" (T.to_string result);
+
+  (* ---- Labels, == and case (formal core, sections 3.1 and 3.2) ---- *)
+  check "a label" "'a" "'a";
+  check "a list of labels" "['a, 'b]" "['a | 'b]";
+  check "==" "x -> x == 1" "(Num) -> 'true | 'false";
+  check "== on any type" "(x, y) -> x == y" "(?X, X) -> 'true | 'false";
+  check_error "== on two types" "1 == \"a\"" "The expression at :1:10 has type String, but Num is expected";
+  check "case" "case 'a { 'a -> 1, 'b -> 2 }" "Num";
+  check "a case on a parameter" "x -> case x { 'a -> 1, 'b -> 2 }" "('a | 'b) -> Num";
+  check "a case on ==" "x -> case x == 1 { 'true -> 'yes, 'false -> 'no }" "(Num) -> 'yes | 'no";
+  check_error "a label the case does not handle" "case 'c { 'a -> 1, 'b -> 2 }"
+    "The label 'c from :1:10 can reach the case at :1:5, which does not handle it";
+  check_error "a case that handles only one result of ==" "x -> case x == 1 { 'true -> 0 }"
+    "The label 'false from :1:15 can reach the case at :1:10, which does not handle it";
+  check_error "a case on a number" "case 1 { 'a -> 1, 'b -> 2 }"
+    "The expression at :1:10 has type Num, but 'a | 'b is expected";
+  check_error "branches of different types" "x -> case x { 'a -> 1, 'b -> \"s\" }"
+    "The expression at :1:34 has type String, but Num is expected";
+  check_error "a label a signature does not accept" "xs -> filter(xs, x -> 'maybe)"
+    "The label 'maybe from :1:27 can reach 'filter' at :1:11, which does not accept it";
+
+  (* Label sets are shared by every use of a local (formal core, section
+     3.2): case R18, with locals in place of fields. *)
+  check_file "a local's label set is shared" "v = 'a, f = () -> v, g = () -> [v, 'b]"
+    "v: 'a | 'b; f: () -> 'a | 'b; g: () -> ['a | 'b]";
+  check_file_error "so one use can break another, as in case R18"
+    "v = 'a, f = () -> v, h = () -> case f() { 'a -> 1 }, g = () -> length([v, 'b])"
+    "The label 'b from :1:75 can reach the case at :1:32, which does not handle it";
+  check_file "a function's parameter gets every label passed to it"
+    "f = x -> case x { 'a -> 1, 'b -> 2 }, n = f('a) + f('b)"
+    "f: ('a | 'b) -> Num; n: Num";
+  check_file_error "a label passed to a case that does not handle it"
+    "f = x -> case x { 'a -> 1 }, n = f('b)"
+    "The label 'b from :1:36 can reach the case at :1:10, which does not handle it";
+
+  (* Unreachable branches are warnings, judged once all constraints are in
+     (formal core, section 3.1). *)
+  check_warnings "an unreachable branch, as in case A11" "x = 'a, y = case x { 'a -> 1, 'b -> 2 }"
+    [ "The case at :1:13 has a branch for 'b, which never reaches it" ];
+  check_warnings "found after a later use" "f = x -> case x { 'a -> 1, 'b -> 2 }, n = f('a)"
+    [ "The case at :1:10 has a branch for 'b, which never reaches it" ];
+  check_warnings "no warning when every branch is reached"
+    "f = x -> case x { 'a -> 1, 'b -> 2 }, n = f('a) + f('b)" [];
+  check_warnings "no warning when nothing reaches the case" "f = x -> case x { 'a -> 1, 'b -> 2 }" [];
 
   if !failures > 0 then exit 1 else print_endline "infer tests passed"

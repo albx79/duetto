@@ -170,6 +170,12 @@ type warning =
       member: string;
       position: position;
     }
+  (* A case branch for a label that never reaches the case (formal core,
+     section 3.1). *)
+  | Unreachable_branch of {
+      label: string;
+      position: position;
+    }
 
 let string_of_position = Position.to_string
 
@@ -370,4 +376,7 @@ let string_of_warning = function
   | Repeated_union_member { member; position } ->
       Printf.sprintf "The union at %s contains %s more than once"
         (string_of_position position) member
+  | Unreachable_branch { label; position } ->
+      Printf.sprintf "The case at %s has a branch for '%s, which never reaches it"
+        (string_of_position position) label
 

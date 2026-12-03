@@ -1,5 +1,5 @@
-(* Type inference for expressions and structs (formal core, sections 3.1
-   and 4). Labels, == and case come with step 4.
+(* Type inference for expressions and structs (formal core, sections 3.1,
+   3.2 and 4).
 
    Each rule creates fresh variables and unifies at once. A failure is
    reported at the expression being checked, with the types as they were
@@ -19,9 +19,14 @@ type env = {
   vars : ty Int_map.t;
   (* The signatures of the file's fields, by id (step 7). *)
   fields : (int, Scheme.t) Hashtbl.t;
+  (* Every case typed so far: its scrutinee's label set, its branch
+     labels and its position, to find unreachable branches once all
+     constraints are in. *)
+  cases : (lvar * string list * Position.t) list ref;
 }
 
-let empty_env () = { level = 0; vars = Int_map.empty; fields = Hashtbl.create 8 }
+let empty_env () =
+  { level = 0; vars = Int_map.empty; fields = Hashtbl.create 8; cases = ref [] }
 
 let error e = raise (Diagnostic.Error e)
 let position (loc : Ast.location) = loc.start_pos
@@ -258,8 +263,31 @@ let rec infer env (e : Core.expr) : ty =
   match e.node with
   | Core.Num _ -> Num
   | Core.String _ -> String
-  | Core.Label _ | Core.Eq _ | Core.Case _ ->
-      invalid_arg "Infer.infer: labels, == and case come with step 4"
+  (* [Label]: {'a} ⊆ ℓ. *)
+  | Core.Label l -> fresh_labels ~lower:[ (l, position e.loc) ] ()
+  (* [Eq]: both sides have one type, and the result may be either label. *)
+  | Core.Eq (a, b) ->
+      let ta = infer env a in
+      let tb = infer env b in
+      unify_at b.loc ~expected:ta ~actual:tb;
+      let here = position e.loc in
+      fresh_labels ~lower:[ ("true", here); ("false", here) ] ()
+  (* [Case]: the scrutinee is a label set that only the branch labels may
+     reach, and every branch has the result's type. *)
+  | Core.Case (scrutinee, branches) ->
+      let t = infer env scrutinee in
+      let labels = List.map fst branches in
+      let handler = { at = position e.loc; signature = None } in
+      let scrutinee_set = { label_id = fresh_id (); lower = []; upper = [ (labels, handler) ]; label_link = None } in
+      unify_at scrutinee.loc ~expected:(Labels scrutinee_set) ~actual:t;
+      env.cases := (scrutinee_set, labels, handler.at) :: !(env.cases);
+      let result = fresh_var ~level:env.level in
+      List.iter
+        (fun (_, (body : Core.expr)) ->
+          let tb = infer env body in
+          unify_at body.loc ~expected:result ~actual:tb)
+        branches;
+      result
   | Core.Struct s -> infer_struct env s
   | Core.Var v ->
       (match Int_map.find_opt v.id env.vars with
@@ -365,9 +393,35 @@ and infer_bindings env bindings =
       { env with vars = List.fold_left2 add env.vars component types })
     env (components bindings)
 
-(* Infers the types of a file's locals. Fields have signatures, and are
-   checked against them in step 7. *)
+(* A branch is unreachable if its label is not in the final lower bound of
+   the scrutinee's set (formal core, section 3.1). A case that nothing
+   reaches at all is not reported: the problem there is the unused code
+   around it. *)
+let unreachable_branches cases =
+  List.concat_map
+    (fun (set, labels, position) ->
+      match lower_bound set with
+      | [] -> []
+      | reaching ->
+          List.filter_map
+            (fun label ->
+              if List.mem label reaching then None
+              else Some (Diagnostic.Unreachable_branch { label; position }))
+            labels)
+    cases
+  |> List.stable_sort (fun w1 w2 ->
+         match w1, w2 with
+         | Diagnostic.Unreachable_branch { position = p1; _ },
+           Diagnostic.Unreachable_branch { position = p2; _ } ->
+             compare (p1.line, p1.column) (p2.line, p2.column)
+         | _ -> 0)
+
+(* Infers the types of a file's locals, and the warnings found once every
+   constraint is in. Fields have signatures, and are checked against them
+   in step 7. *)
 let file ?(fields = Hashtbl.create 8) (f : Core.file) =
   let locals = List.filter (fun (b : Core.binding) -> not b.is_field) f.bindings in
-  let env = infer_bindings { (empty_env ()) with fields } locals in
-  List.map (fun (b : Core.binding) -> (b.var, Int_map.find b.var.id env.vars)) locals
+  let start = { (empty_env ()) with fields } in
+  let env = infer_bindings start locals in
+  let types = List.map (fun (b : Core.binding) -> (b.var, Int_map.find b.var.id env.vars)) locals in
+  (types, unreachable_branches (List.rev !(start.cases)))
