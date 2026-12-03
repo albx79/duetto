@@ -1,0 +1,253 @@
+# Next steps: the type checker
+
+The type checker follows the pipeline of [`doc/FormalCore.md`](doc/FormalCore.md),
+section 7.4:
+
+1. Elaborate every spec into usage types (step 5).
+2. Every field must have at least one usage (step 6).
+3. Extract a signature for every field (step 6).
+4. Re-type every spec against the signatures (step 7).
+5. Infer locals and check fields against their signatures (step 7).
+6. Run specs: outside the type checker.
+
+## Status
+
+| Step | Content | State |
+| --- | --- | --- |
+| 1 | Signature types and their printer (`lib/scheme.ml`) | done |
+| 2 | Lowering to the core form (`lib/lower.ml`, `lib/core.ml`, `lib/builtins.ml`) | done |
+| 3 | Inference: types, unification, rows, expressions, structs (`lib/ty.ml`, `lib/unify.ml`, `lib/infer.ml`) | done |
+| 4 | Label sets: bounds, polarity, `==`, `case` | done |
+| 5a | Rigid variables and rigid rows | done |
+| 5b | Usage types: freezing, empty-list defaulting, the section 8 notation (`lib/usage.ml`) | done |
+| 5c | Spec elaboration | planned below |
+| 6 | Extraction | planned below |
+| 7 | Production checking and the pipeline | planned below |
+
+Each sub-step is implemented, tested and reviewed before the next one starts.
+
+---
+
+## Step 5c: spec elaboration (formal core, section 5)
+
+**Goal:** for each spec, type its body and produce one frozen usage type
+per occurrence of a field.
+
+### Design
+
+- **Field uses** (`[FieldUse]`, section 5.1). The environment of `Infer`
+  gets a *field mode*: in a spec, a `Field` node gets a fresh variable and
+  is recorded as a usage (field, position, variable); with signatures (step
+  7), it instantiates the field's signature as today. Each occurrence is
+  its own usage, including a field used as a value.
+- **`some(T)`** (`[Some]`, section 5.2). Lowering already gives `T` as a
+  `Scheme` type, with its `?A` and row variables numbered per spec.
+  Elaboration copies it with:
+  - each `?A` mapped to one rigid variable for the whole spec, named as
+    written, with the scope "this spec";
+  - each row variable, named or anonymous, mapped to a rigid row. Its lacks
+    set is the union of the fields next to it in **every** `some` of the
+    spec, computed in a pass over the spec before typing anything;
+  - label sets freshened as sources (lower bounds, from the position of
+    the `some`), as `instantiate` does with positive polarity.
+
+  This reuses `Infer.instantiate`, with two optional hooks that say what a
+  generalization variable and a row variable become.
+- **Locals** (`[Let]`). Spec locals are never generalized (decision 3 of
+  the step 5 plan): every local is bound up front, to its `some` type or a
+  fresh variable, and the entries are typed in source order.
+- **`ensure`** (`[Ensure]`). The expression's type must be a label set
+  within `'true | 'false`. The upper bound needs its own handler, so that
+  an unhandled label reads "...can reach the ensure at 4:3, which needs
+  'true or 'false". `Ty.handler` becomes a kind: a case, an ensure, or a
+  named signature.
+- **Solving** (section 5.3). After the body is typed, each recorded usage
+  is frozen with `Usage.freeze`. Rigid variables are already protected by
+  unification, so a spec that binds one (R4, R15) has failed by then.
+- **Output.** `Spec.elaborate : Core.spec -> usages * warnings`, where a
+  usage is the field, the spec, the position and the frozen type.
+  Unreachable-branch warnings are collected in specs as in files.
+
+### Also in 5c (decision 5 of the step 5 plan)
+
+- **Function-carrying `some` is outside the core** (section 1). Lowering
+  rejects a `some(T)` whose `T` contains a function type, and the lowering
+  test that accepts `some(() -> Num)` becomes a "not supported" test.
+- **Fix the formal core's section 8 table.** A13, A14 and A15 write the
+  rows from projections as rigid (`ρ̂`), but section 5.3, item 4, makes them
+  flexible (`ρ`), and section 6.2 joins only rows that are not rigid. A1
+  writes `({ | ∅ }) -> Num` where A9 writes `() -> ...`; normalize to `()`.
+
+### Tests (`test/test_spec.ml`)
+
+- The usage column of every row A1 to A15 in section 8.1, pasted from the
+  corrected table. Fields get placeholder implementations, since
+  elaboration does not look at them.
+- R4 and R15, rejected during elaboration with exact messages.
+- `ensure 1` and `ensure 'maybe`, with exact messages.
+- The lacks pre-pass: `some({ ..?R })` followed by `some({ id: Num, ..R })`
+  gives `R` the lacks set `{id}`.
+- Two calls of one field in one spec give two usages.
+
+---
+
+## Step 6: extraction (formal core, section 6)
+
+**Goal:** for each field, from its usages in every spec, either a signature
+(`Scheme.t`) or a conflict with a useful message.
+
+### What the formal core asks for
+
+The signature is chosen by section 6.4; anti-unification (6.1) only helps
+diagnostics.
+
+1. **Candidates.** Every usage `U*` is a candidate. Its **candidate
+   signature** `σ(U*)` is `U*` with:
+   - rigid variables generalized (`gen`), rigid rows keeping their lacks
+     sets;
+   - every label position replaced by the set joined over the usages of
+     `U*`'s spec (6.3);
+   - every positive record position without a rigid row replaced by the
+     row joined over the usages of `U*`'s spec (6.2), and closed.
+2. **Fully constrained.** `U*` qualifies only if `σ(U*)` has no flexible
+   variables, no flexible rows outside joined positions, and no empty label
+   set.
+3. **Compatibility.** Every usage `U`, in every spec, must match:
+   `U ⊑ σ(U*)` (6.4). This is one-sided matching with one consistent
+   substitution, with special rules at label positions (inclusion), at
+   positive `Never`, and at joined records (inclusion of fields).
+4. **Choice.** The first qualifying candidate wins: section 6.4 shows that
+   all qualifying candidates give the same signature up to renaming.
+
+### Design
+
+- **Positions are paths.** A position is the path from the root of the
+  type: parameter *i*, result, list element, record field *f*. The usages
+  of one spec are walked **together**: at each path, the tuple of their
+  subterms there, which may be shorter where a usage has a flexible
+  variable (a wildcard). This joint walk computes the joins, and its
+  polarity, which flips at parameters, decides the label rule:
+  - negative: `S = ⋃ L⁻`;
+  - positive: `S = ⋃ L⁻ ∪ ⋃ L⁺`, and each `L⁺` present must contain `S`
+    (otherwise a case handles too few labels, as in R7).
+- **A joined row can bring fields from other usages.** In A15, `U*` has
+  only `div`, and `mod` comes from the other usage. So `σ(U*)` is built by
+  the joint walk itself, not by editing `U*`: at a joined record, each
+  field's type is built from the tuple of usages that have the field, and
+  those must agree (R25).
+- **Matching** (`U ⊑ σ`) walks a usage against a signature with two
+  tables: generalization variables of `σ` to subterms of `U`, and flexible
+  variables of `U` to subterms of `σ`. A variable seen again must map to an
+  equal subterm. This is read-only, so it cannot disturb frozen usages.
+- **Signatures** are `Scheme.t`, printed with `Scheme.to_string`.
+- **Where `Never` came from.** A signature `Never` that came from
+  empty-list defaulting needs a dedicated message in step 7 (R20). The
+  extracted signature records the paths where that happened.
+
+### Sub-steps
+
+| Sub-step | Content | Tested by |
+| --- | --- | --- |
+| 6a | Paths, the joint walk, `σ(U*)` with label and row joins, the fully-constrained test | one-spec cases: A1-A4, A6, A9, A11-A13, A15; R13, R16 and R25 found as "no candidate qualifies" |
+| 6b | Matching (`U ⊑ σ`) and the choice of `U*`; "no spec uses f" (R8) | A5, A7, A8, A14; R1-R3, R7, R8, R10, R11, R23, R24, R26-R28 rejected with a generic conflict message |
+| 6c | Dedicated messages | the exact reasons of section 8.2 for every extraction-stage R case |
+
+### Messages (6c)
+
+A generic conflict ("no use of `f` is compatible with all the others: spec
+P and spec Q disagree at the result") is enough for 6b. Section 8.2 asks for
+more specific messages, which fall into a few kinds:
+
+- **Unconstrained position** (R13, R16): "the most general use of `f`
+  (spec P) does not constrain its result; add an `ensure` that does".
+- **Split observations** (R26, R27, R28): "spec P observes `'true` and spec
+  Q observes `'false` at the result of `same`; one spec must observe both".
+- **Relationship broken by a concrete use** (R10) and **partially generic
+  uses** (R11): found by anti-unification (6.1), which locates the
+  positions where the tuples disagree.
+- **Concrete where generic was probably meant** (R1): suggest `some(?A)`.
+- **Inclusion failures** (R7, R23): name the label or field and both
+  specs.
+
+### Decisions to confirm before 6a
+
+1. **Paths and the joint walk**, as above, rather than joining after the
+   fact. It is one traversal for joins, polarity and the
+   fully-constrained test.
+2. **Candidates are tried in source order** (spec order, then occurrence
+   order), and the first that qualifies wins.
+3. **Messages come in two stages**: generic in 6b, dedicated in 6c, so that
+   extraction is right before it is helpful.
+4. **The lacks sets of rigid rows are kept** in signatures, as section 9.2
+   records for now (option 1 of that open point).
+
+---
+
+## Step 7: production checking and the pipeline (formal core, section 7)
+
+**Goal:** check every field's implementation against its signature,
+re-type every spec against all signatures, and run the whole pipeline on a
+file.
+
+### What the formal core asks for
+
+- **`Γsig`** (7.1): `Γ₀`, plus every field's signature. `Infer` already
+  instantiates a field's signature at each use (fresh⁺).
+- **Locals** are inferred in `Γsig` (4.2), as `Infer.file` does now, with
+  the fields given.
+- **`[Check]`** (7.2): a field's body is inferred, then unified with its
+  signature copied with flipped polarity (fresh⁻), its generalization
+  variables made rigid (skolems), and its rows made rigid with their lacks
+  sets. Since every local is generalized, each check is independent, and
+  no escape check is needed (section 9.2). Label sets of locals are shared
+  by all checks (3.2).
+- **Re-typing specs** (7.4, step 4): every spec is typed again, with each
+  field use instantiating its signature. This catches specs that are
+  ill-typed as a whole (R14).
+
+### Design
+
+- **Skolemizing copy.** The `some` elaboration of 5c already copies a
+  `Scheme` type with rigid variables. `[Check]` uses the same hooks, with
+  negative polarity and the scope "the signature of `f`", so that a
+  failure reads "X stands for any type in the signature of `identity`"
+  (R5).
+- **Spec re-typing** is 5c's elaboration in the other field mode
+  (signatures instead of usages), so it needs no new code beyond the
+  switch.
+- **Messages for results.** A result label set gets, under fresh⁻, an
+  upper bound from the field's own signature. Its handler says "the result
+  of `cmp`", so that R6, R17 and R21 read "`cmp` returns `'gt`, which no
+  spec observes or handles". Likewise, an extra field at a closed result
+  reads "`mk` returns the field `name`, which no spec observes" (R22), and
+  a `Never` from empty-list defaulting (recorded in step 6) reads "`keep`
+  returns `Num` elements, but its specs only observed an empty list" (R20).
+- **The pipeline**: `Check.file : Core.file -> signatures * warnings`,
+  raising the first error. Its stages are the six steps at the top of this
+  file, minus running specs.
+
+### Sub-steps
+
+| Sub-step | Content | Tested by |
+| --- | --- | --- |
+| 7a | Skolemizing fresh⁻ copy, and `[Check]` for one field given its signature | A10-A15 implementations accepted; R5, R9, R12 rejected |
+| 7b | Result messages: unobserved labels and fields, empty-list `Never` | R6, R17, R20, R21, R22 with exact messages |
+| 7c | Re-typing specs against signatures | R14; R18 with fields, as in the table |
+| 7d | `Check.file`, the whole pipeline, and an entry point | every A case accepted with its signature; every R case rejected at its stage; `examples/invoice.duetto` checks, with the signatures in its comments |
+
+### Decisions to confirm before 7a
+
+1. **An entry point to run the checker on a file.** `bin/main.ml` is your
+   evaluator, so I would not touch it. Options: a second executable
+   (`bin/check.ml`, run as `dune exec duetto-check < file.duetto`) that
+   prints every signature and warning, or no executable until you want
+   one.
+2. **Where messages point.** Section 7.4, step 5, asks that a failing
+   field's message name the specs whose usages produced the conflicting
+   part of its signature. That needs extraction to record, for each part of
+   a signature, which spec supplied it. I would start with messages that
+   name the field and the position, and add the spec names once the basic
+   checks pass.
+3. **The invoice example as the final acceptance test.** Its comments
+   state the signatures that extraction should produce, so 7d would
+   compare them with the checker's output.
