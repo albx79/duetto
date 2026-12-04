@@ -221,7 +221,7 @@ let () =
       (match T.repr (List.hd (fst (parts (inst (S.Function ([ ab ], S.Num)))))) with
          | T.Labels l ->
              (match (T.label_repr l).upper with
-              | [ (_, { T.signature = Some "f"; _ }) ] -> ()
+              | [ (_, { T.kind = Duetto.Diagnostic.Signature "f"; _ }) ] -> ()
               | _ -> Alcotest.fail "wrong handler")
          | _ -> Alcotest.fail "not a label set"));
     test "Never in a result becomes a variable" (fun () ->

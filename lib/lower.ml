@@ -428,6 +428,12 @@ and lower_bindings st ctx frame bindings =
 
 (* ---- Specs ---- *)
 
+let rec contains_function = function
+  | Scheme.Function _ -> true
+  | Scheme.Num | Scheme.String | Scheme.Never | Scheme.Labels _ | Scheme.Var _ -> false
+  | Scheme.List t -> contains_function t
+  | Scheme.Record (fields, _) -> List.exists (fun (_, t) -> contains_function t) fields
+
 let title_to_string (title : A.spec_title) =
   String.concat ""
     (List.map
@@ -479,11 +485,16 @@ let lower_spec st ctx title entries loc : Core.spec =
                (match value.node with
                 | A.Some_val t ->
                     let t = lower_type st { aliases; params = []; vars = Some vars } t in
+                    (* Generating functions needs recipes, which are outside
+                       the formal core (section 1). Checked after expansion,
+                       so that an alias cannot hide a function. *)
+                    if contains_function t then
+                      not_supported "'some' of a type that contains a function" value.loc;
                     [ Core.Some_value (info.var, t, value.loc) ]
                 | _ -> [ Core.Let (info.var, lower_expr st ctx value) ])
            | A.Ensure e ->
                frame.current_is_lambda <- false;
-               [ Core.Ensure (lower_expr st ctx e) ]
+               [ Core.Ensure (lower_expr st ctx e, entry.loc) ]
            | A.Type_local _ -> []
            (* The parser reports the other entries (spec, section 3.2). *)
            | _ -> not_supported "This entry in a spec" entry.loc)

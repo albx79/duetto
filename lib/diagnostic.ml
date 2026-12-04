@@ -1,5 +1,12 @@
 type position = Position.t
 
+(* What restricts a label set, for messages: a case, an ensure, or the
+   signature of a field or built-in, by name. *)
+type handler_kind =
+  | Case
+  | Ensure
+  | Signature of string
+
 type error =
   | Unexpected_character of {
       character: string;
@@ -158,9 +165,7 @@ type error =
       label: string;
       origin: position;
       handler: position;
-      (* None for a case; the name of a field or built-in whose signature
-         does not accept the label. *)
-      signature: string option;
+      handler_kind: handler_kind;
     }
 
 exception Error of error
@@ -364,11 +369,15 @@ let string_of_error = function
         (string_of_position position) expected
         (if expected = 1 then "" else "s") actual
 
-  | Unhandled_label { label; origin; handler; signature = None } ->
+  | Unhandled_label { label; origin; handler; handler_kind = Case } ->
       Printf.sprintf "The label '%s from %s can reach the case at %s, which does not handle it"
         label (string_of_position origin) (string_of_position handler)
 
-  | Unhandled_label { label; origin; handler; signature = Some name } ->
+  | Unhandled_label { label; origin; handler; handler_kind = Ensure } ->
+      Printf.sprintf "The label '%s from %s can reach the ensure at %s, which needs 'true or 'false"
+        label (string_of_position origin) (string_of_position handler)
+
+  | Unhandled_label { label; origin; handler; handler_kind = Signature name } ->
       Printf.sprintf "The label '%s from %s can reach '%s' at %s, which does not accept it"
         label (string_of_position origin) name (string_of_position handler)
 

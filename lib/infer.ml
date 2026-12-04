@@ -10,6 +10,21 @@ open Ty
 module Int_map = Map.Make (Int)
 module Int_set = Set.Make (Int)
 
+(* One use of a field of the file in a spec being elaborated: its own
+   variable, recorded where it occurs (formal core, section 5.1). *)
+type field_use = {
+  field : Core.var;
+  at : Position.t;
+  ty : ty;
+}
+
+(* How a use of a field of the file is typed: by the field's signature,
+   in production code and when specs are re-typed (step 7), or as a usage
+   of a spec being elaborated, with a fresh variable for each use. *)
+type field_mode =
+  | Signatures of (int, Scheme.t) Hashtbl.t
+  | Usages of field_use list ref
+
 type env = {
   (* The level of the binding being typed: variables created now get it,
      and generalization quantifies those deeper than the level outside. *)
@@ -17,8 +32,7 @@ type env = {
   (* The types of bindings in scope, by id. A generalized local's type has
      variables at [generic_level], which each use copies. *)
   vars : ty Int_map.t;
-  (* The signatures of the file's fields, by id (step 7). *)
-  fields : (int, Scheme.t) Hashtbl.t;
+  fields : field_mode;
   (* Every case typed so far: its scrutinee's label set, its branch
      labels and its position, to find unreachable branches once all
      constraints are in. *)
@@ -26,7 +40,7 @@ type env = {
 }
 
 let empty_env () =
-  { level = 0; vars = Int_map.empty; fields = Hashtbl.create 8; cases = ref [] }
+  { level = 0; vars = Int_map.empty; fields = Signatures (Hashtbl.create 8); cases = ref [] }
 
 let error e = raise (Diagnostic.Error e)
 let position (loc : Ast.location) = loc.start_pos
@@ -46,8 +60,15 @@ let unit = Record ([], Closed)
 
    [polarity] is that of the whole type: Positive at a use (fresh⁺), and
    Negative when a field's body is checked against its own signature
-   (fresh⁻, step 7). *)
-let instantiate ?(polarity = Positive) ~(origin : Position.t) ~name level (s : Scheme.t) =
+   (fresh⁻, step 7).
+
+   [type_var] and [row_var], when given, say what each generalization
+   variable and row variable becomes, instead of a fresh flexible one: a
+   rigid variable for a spec's some(T) (section 5.2), and for a field's
+   own signature when it is checked (step 7). They are called at every
+   occurrence, so they must return the same result for the same id. *)
+let instantiate ?(polarity = Positive) ?type_var ?row_var ~(origin : Position.t) ~name level
+    (s : Scheme.t) =
   let types = Hashtbl.create 8 and rows = Hashtbl.create 8 in
   let rec copy polarity = function
     | Scheme.Num -> Num
@@ -59,7 +80,7 @@ let instantiate ?(polarity = Positive) ~(origin : Position.t) ~name level (s : S
     | Scheme.Labels set ->
         (match polarity with
          | Positive -> fresh_labels ~lower:(List.map (fun l -> (l, origin)) set) ()
-         | Negative -> fresh_labels ~upper:[ (set, { at = origin; signature = Some name }) ] ())
+         | Negative -> fresh_labels ~upper:[ (set, { at = origin; kind = Signature name }) ] ())
     | Scheme.List t -> List (copy polarity t)
     | Scheme.Record (fields, row) ->
         let fields = List.map (fun (f, t) -> (f, copy polarity t)) fields in
@@ -68,22 +89,28 @@ let instantiate ?(polarity = Positive) ~(origin : Position.t) ~name level (s : S
         let params = List.map (copy (flip polarity)) params in
         Function (params, copy polarity result)
     | Scheme.Var x ->
-        (match Hashtbl.find_opt types x with
-         | Some t -> t
+        (match type_var with
+         | Some f -> f x
          | None ->
-             let t = fresh_var ~level in
-             Hashtbl.add types x t;
-             t)
+             (match Hashtbl.find_opt types x with
+              | Some t -> t
+              | None ->
+                  let t = fresh_var ~level in
+                  Hashtbl.add types x t;
+                  t))
   and copy_row = function
     | Scheme.Closed -> Closed
     | Scheme.Row_var r ->
-        (match Hashtbl.find_opt rows r with
-         | Some row -> row
+        (match row_var with
+         | Some f -> f r
          | None ->
-             let lacks = Names.of_list (Option.value ~default:[] (List.assoc_opt r s.lacks)) in
-             let row = fresh_row ~level ~lacks in
-             Hashtbl.add rows r row;
-             row)
+             (match Hashtbl.find_opt rows r with
+              | Some row -> row
+              | None ->
+                  let lacks = Names.of_list (Option.value ~default:[] (List.assoc_opt r s.lacks)) in
+                  let row = fresh_row ~level ~lacks in
+                  Hashtbl.add rows r row;
+                  row))
   in
   copy polarity s.body
 
@@ -236,7 +263,7 @@ let unify_at loc ~expected ~actual =
         | Unify.Unhandled_label { label; origin; handler } ->
             error
               (Diagnostic.Unhandled_label
-                 { label; origin; handler = handler.at; signature = handler.signature })
+                 { label; origin; handler = handler.at; handler_kind = handler.kind })
         | Unify.Clash (Rigid r, _) | Unify.Clash (_, Rigid r) -> Some (rigid_detail r)
         | Unify.Clash _ -> None
         | Unify.Fixed_row r ->
@@ -270,7 +297,7 @@ let rec infer env (e : Core.expr) : ty =
   | Core.Case (scrutinee, branches) ->
       let t = infer env scrutinee in
       let labels = List.map fst branches in
-      let handler = { at = position e.loc; signature = None } in
+      let handler = { at = position e.loc; kind = Diagnostic.Case } in
       let scrutinee_set = { label_id = fresh_id (); lower = []; upper = [ (labels, handler) ]; label_link = None } in
       unify_at scrutinee.loc ~expected:(Labels scrutinee_set) ~actual:t;
       env.cases := (scrutinee_set, labels, handler.at) :: !(env.cases);
@@ -287,9 +314,19 @@ let rec infer env (e : Core.expr) : ty =
        | Some t -> instantiate_local env.level t
        | None -> invalid_arg ("Infer.infer: unbound " ^ Core.var_to_string v))
   | Core.Field v ->
-      (match Hashtbl.find_opt env.fields v.id with
-       | Some s -> instantiate ~origin:(position e.loc) ~name:v.name env.level s
-       | None -> invalid_arg ("Infer.infer: no signature for " ^ v.name))
+      (match env.fields with
+       | Signatures signatures ->
+           (match Hashtbl.find_opt signatures v.id with
+            | Some s -> instantiate ~origin:(position e.loc) ~name:v.name env.level s
+            | None -> invalid_arg ("Infer.infer: no signature for " ^ v.name))
+       (* [FieldUse]: a fresh variable at the outermost level, since it is
+          free in the spec's environment. Created deeper, it could be
+          generalized with a local of a nested block, and the constraints
+          on that local's later uses would never reach the usage. *)
+       | Usages uses ->
+           let t = fresh_var ~level:0 in
+           uses := { field = v; at = position e.loc; ty = t } :: !uses;
+           t)
   | Core.Builtin b ->
       instantiate ~origin:(position e.loc) ~name:(Builtins.to_string b) env.level (Builtins.scheme b)
   | Core.List items ->
@@ -420,7 +457,7 @@ let unreachable_branches cases =
    in step 7. *)
 let file ?(fields = Hashtbl.create 8) (f : Core.file) =
   let locals = List.filter (fun (b : Core.binding) -> not b.is_field) f.bindings in
-  let start = { (empty_env ()) with fields } in
+  let start = { (empty_env ()) with fields = Signatures fields } in
   let env = infer_bindings start locals in
   let types = List.map (fun (b : Core.binding) -> (b.var, Int_map.find b.var.id env.vars)) locals in
   (types, unreachable_branches (List.rev !(start.cases)))

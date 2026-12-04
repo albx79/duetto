@@ -20,7 +20,7 @@ section 7.4:
 | 4 | Label sets: bounds, polarity, `==`, `case` | done |
 | 5a | Rigid variables and rigid rows | done |
 | 5b | Usage types: freezing, empty-list defaulting, the section 8 notation (`lib/usage.ml`) | done |
-| 5c | Spec elaboration | planned below |
+| 5c | Spec elaboration (`lib/spec.ml`) | done |
 | 6 | Extraction | planned below |
 | 7 | Production checking and the pipeline | planned below |
 
@@ -28,7 +28,7 @@ Each sub-step is implemented, tested and reviewed before the next one starts.
 
 ---
 
-## Step 5c: spec elaboration (formal core, section 5)
+## Step 5c: spec elaboration (formal core, section 5) — done
 
 **Goal:** for each spec, type its body and produce one frozen usage type
 per occurrence of a field.
@@ -170,6 +170,16 @@ more specific messages, which fall into a few kinds:
   specs.
 
 ### Decisions to confirm before 6a
+
+0. **A field passed to another field is unconstrained** (found in 5c).
+   In `ensure apply(g, 1) == 1`, `apply` has no signature during
+   elaboration, only a usage, so nothing relates its parameter to `g`, and
+   `g`'s usage is a bare `α`. Unless another spec uses `g` directly, `g`
+   has no fully constrained usage, and extraction reports it. This is what
+   sections 5 and 6 specify; the question is whether that is acceptable,
+   or whether extraction should be iterated: extract `apply` first, then
+   re-elaborate with its signature to learn about `g`. Passing a field to a
+   built-in, as in `map([1], g)`, does constrain `g`.
 
 1. **Paths and the joint walk**, as above, rather than joining after the
    fact. It is one traversal for joins, polarity and the

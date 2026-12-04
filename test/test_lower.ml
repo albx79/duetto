@@ -94,14 +94,18 @@ let () =
   check "rows" "spec rows { p = some({ name: String, .. }), q = some({ id: Num, ..?R }), r = some({ ..R }) }"
     "spec rows { p#0 = some({ name: String, .. }), q#1 = some({ id: Num, ..?R }), r#2 = some({ ..R }) }";
   check "aliases are expanded"
-    "Bool: 'true | 'false, Ordering(A): { compare: (A, A) -> 'lt | 'eq | 'gt }, spec s { b = some(Bool), o = some(Ordering(Num)) }"
-    "spec s { b#0 = some('true | 'false), o#1 = some({ compare: (Num, Num) -> 'lt | 'eq | 'gt }) }";
+    "Bool: 'true | 'false, Pair(A): { first: A, second: A }, spec s { b = some(Bool), p = some(Pair(Num)) }"
+    "spec s { b#0 = some('true | 'false), p#1 = some({ first: Num, second: Num }) }";
   check "aliases in any order, and private to a spec"
-    "spec s { NumOrd = Ordering(Num), o = some(NumOrd) }, Ordering(A): { compare: (A, A) -> Num }"
-    "spec s { o#0 = some({ compare: (Num, Num) -> Num }) }";
+    "spec s { NumPair = Pair(Num), p = some(NumPair) }, Pair(A): { first: A, second: [A] }"
+    "spec s { p#0 = some({ first: Num, second: [Num] }) }";
   check "unions are flattened" "Bool = 'true | 'false, Tri = Bool | 'maybe, spec s { t = some(Tri) }"
     "spec s { t#0 = some('true | 'false | 'maybe) }";
-  check "zero-argument function type" "spec s { f = some(() -> Num) }" "spec s { f#0 = some(() -> Num) }";
+  check_error "some of a function type" "spec s { f = some(() -> Num) }"
+    (not_supported "'some' of a type that contains a function" ":1:14");
+  check_error "some of a function behind an alias"
+    "Ordering(A): { compare: (A, A) -> Num },\nspec s { o = some(Ordering(Num)) }"
+    (not_supported "'some' of a type that contains a function" ":2:14");
 
   check_error "unknown type" "spec s { x = some(Strng) }" "Unknown type 'Strng' at :1:19";
   check_error "a variable before its ?" "spec s { y = some(A), x = some(?A) }" "Unknown type 'A' at :1:19";

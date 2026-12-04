@@ -56,6 +56,15 @@
  (modules test_usage)
  (libraries duetto alcotest))
 
+(test
+ (name test_spec)
+ (modules test_spec)
+ (deps
+  (glob_files ../examples/*.duetto))
+ (action
+  (run %{test} --fixtures %{deps}))
+ (libraries duetto alcotest test_support))
+
 ; Every example must parse and lower without warnings; as for test_parser,
 ; the files are passed as arguments.
 (test

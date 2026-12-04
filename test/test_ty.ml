@@ -15,7 +15,7 @@ let rvar_of = function
   | Closed | Rigid_row _ -> invalid_arg "rvar_of"
 
 let at line column = { Duetto.Position.filename = ""; line; column }
-let case line column = { at = at line column; signature = None }
+let case line column = { at = at line column; kind = Duetto.Diagnostic.Case }
 let lvar_of = function Labels l -> l | _ -> invalid_arg "lvar_of"
 
 let () =

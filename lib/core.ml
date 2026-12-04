@@ -62,7 +62,8 @@ type spec_entry =
   (* x = some(T). Its type and row variables are rigid in the spec (formal
      core, section 5.2). *)
   | Some_value of var * Scheme.ty * location
-  | Ensure of expr
+  (* ensure e, and the position of the ensure itself. *)
+  | Ensure of expr * location
 
 type spec = {
   title : string;
@@ -142,7 +143,7 @@ let spec_to_string spec =
   let entry = function
     | Let (v, e) -> var_to_string v ^ " = " ^ expr_to_string e
     | Some_value (v, t, _) -> var_to_string v ^ " = some(" ^ type_to_string t ^ ")"
-    | Ensure e -> "ensure " ^ expr_to_string e
+    | Ensure (e, _) -> "ensure " ^ expr_to_string e
   in
   "spec " ^ spec.title ^ " { " ^ String.concat ", " (List.map entry spec.entries) ^ " }"
 

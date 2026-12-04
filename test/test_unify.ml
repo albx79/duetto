@@ -17,7 +17,10 @@ let describe = function
   | U.Duplicate_field f -> "duplicate field: " ^ f
   | U.Unhandled_label { label; origin; handler } ->
       Printf.sprintf "unhandled: '%s from %d:%d, %s at %d:%d" label origin.line origin.column
-        (match handler.signature with None -> "case" | Some name -> name)
+        (match handler.kind with
+         | Duetto.Diagnostic.Case -> "case"
+         | Duetto.Diagnostic.Ensure -> "ensure"
+         | Duetto.Diagnostic.Signature name -> name)
         handler.at.line handler.at.column
   | U.Fixed_row r -> "fixed row: " ^ rigid_row_to_string r
 
@@ -49,7 +52,7 @@ let check_lacks name r expected =
 let tail r = snd (record_fields [] r)
 let unit = Record ([], Closed)
 let at line column = { Duetto.Position.filename = ""; line; column }
-let case line column = { at = at line column; signature = None }
+let case line column = { at = at line column; kind = Duetto.Diagnostic.Case }
 let labels ?(lower = []) ?(upper = []) () =
   fresh_labels
     ~lower:(List.map (fun (l, (line, column)) -> (l, at line column)) lower)

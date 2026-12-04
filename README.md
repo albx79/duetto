@@ -104,6 +104,9 @@ The suites are in `test/`:
 - `test_infer.ml` checks type inference for expressions and structs.
 - `test_usage.ml` checks usage types: freezing, defaulting empty lists to
   `Never`, and printing in the formal core's notation.
+- `test_spec.ml` checks spec elaboration against the usage column of the
+  formal core's section 8.1, and every file under `examples/` must elaborate
+  without errors or warnings.
 
 `dune test` prints each suite compactly, as a row of dots, one per test case
 (`ALCOTEST_COMPACT`, set in `test/dune`). To see every test case by name,

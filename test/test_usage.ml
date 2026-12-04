@@ -8,7 +8,7 @@ let check name ts expected =
   Alcotest.(check (list string)) name expected actual
 
 let at line column = { Duetto.Position.filename = ""; line; column }
-let case = { at = at 9 9; signature = None }
+let case = { at = at 9 9; kind = Duetto.Diagnostic.Case }
 let var () = fresh_var ~level:1
 let empty () = fresh_empty_origin_var ~level:1
 let unit = Record ([], Closed)

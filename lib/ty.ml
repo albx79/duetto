@@ -4,11 +4,11 @@
 
 module Names = Set.Make (String)
 
-(* What restricts a label set: a case, or the signature of a field or
-   built-in, by name, at the position of its use. *)
+(* What restricts a label set: a case, an ensure, or the signature of a
+   field or built-in, at the position of its use. *)
 type handler = {
   at : Position.t;
-  signature : string option;
+  kind : Diagnostic.handler_kind;
 }
 
 type ty =

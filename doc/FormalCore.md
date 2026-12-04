@@ -542,11 +542,11 @@ These cases pin down the rules. Each lists the usage types that elaboration prod
 
 ### 8.1 Accepted
 
-In usage types, a label position is written as its bounds: `(L⁻, L⁺)`, with `⊤` for an absent upper bound.
+In usage types, a label position is written as its bounds: `(L⁻, L⁺)`, with `⊤` for an absent upper bound. A row from projection is flexible (`ρ`), and one from `..` in `some` is rigid (`ρ̂`); numbered names, such as `ρ1` and `ρ2`, are distinct rows. A zero-argument function is written `() -> τ`. These columns are checked verbatim by `test/test_spec.ml`.
 
 | # | Specs (essentials) | Usage types | Signature |
 | --- | --- | --- | --- |
-| A1 | `x = answer()`, `ensure x == 42` | `({ \| ∅ }) -> Num` | `answer : () -> Num` |
+| A1 | `x = answer()`, `ensure x == 42` | `() -> Num` | `answer : () -> Num` |
 | A2 | `x = greet({ name: "Ada" })`, `ensure x == "Hello, Ada"` | `({ name: String \| ∅ }) -> String` | `greet : ({ name: String }) -> String` |
 | A3 | A2, plus `p = some({ name: String, .. })`, `ensure greet(p) == "Hello, " ++ p.name` | A2's, and `({ name: String \| ρ̂ }) -> String` | `greet : ∀(R lacks name). ({ name: String \| R }) -> String`, printed `({ name: String, .. }) -> String` |
 | A4 | `x = some(?A)`, `ensure identity(x) == x` | `(â) -> â` | `identity : (?X) -> X` |
@@ -558,9 +558,9 @@ In usage types, a label position is written as its bounds: `(L⁻, L⁺)`, with 
 | A10 | Signatures `g : () -> 'a` and `f : ('a \| 'b) -> Num`; production code `h: () -> f(g())` |  | `f(g())` checks `{'a} ⊆ {'a, 'b}` |
 | A11 | `x = 'a`, `y = case x { 'a -> 1, 'b -> 2 }`, `ensure f(x) == 1`; implementation `x -> case x { 'a -> 1 }` | `(({'a}, {'a, 'b})) -> Num` | `f : ('a) -> Num`; the implementation is accepted |
 | A12 | In one spec: `ensure same(1, 1) == 'true`, `ensure same(1, 2) == 'false`; implementation `(a, b) -> a == b` | `(Num, Num) -> ({'true}, ⊤)`, `(Num, Num) -> ({'false}, ⊤)` | `same : (Num, Num) -> 'true \| 'false`; the implementation is accepted |
-| A13 | `c = mk()`, `ensure c.compare(1, 1) == 'eq`, `ensure c.compare(1, 2) == 'lt`; implementation `() -> { compare: (a, b) -> case a == b { 'true -> 'eq, 'false -> 'lt } }` | `() -> { compare: (Num, Num) -> ({'eq, 'lt}, ⊤) \| ρ̂ }` | `mk : () -> { compare: (Num, Num) -> 'eq \| 'lt }`; the implementation is accepted |
-| A14 | Spec P: `ensure load_settings("p").theme == "dark"`; spec Q: `ensure load_settings("q") == { theme: "light", size: 12 }`; implementation `n -> case n == "p" { 'true -> { theme: "dark", size: 10 }, 'false -> { theme: "light", size: 12 } }` | P: `(String) -> { theme: String \| ρ̂ }`; Q: `(String) -> { theme: String, size: Num \| ∅ }` | `load_settings : (String) -> { theme: String, size: Num }`; the implementation is accepted |
-| A15 | In one spec: `ensure intdivmod(7, 2).div == 3` and `ensure intdivmod(7, 2).mod == 1`; implementation `(a, b) -> { div: (a - a % b) / b, mod: a % b }` | `(Num, Num) -> { div: Num \| ρ̂1 }` and `(Num, Num) -> { mod: Num \| ρ̂2 }` | `intdivmod : (Num, Num) -> { div: Num, mod: Num }`; the implementation is accepted |
+| A13 | `c = mk()`, `ensure c.compare(1, 1) == 'eq`, `ensure c.compare(1, 2) == 'lt`; implementation `() -> { compare: (a, b) -> case a == b { 'true -> 'eq, 'false -> 'lt } }` | `() -> { compare: (Num, Num) -> ({'eq, 'lt}, ⊤) \| ρ }` | `mk : () -> { compare: (Num, Num) -> 'eq \| 'lt }`; the implementation is accepted |
+| A14 | Spec P: `ensure load_settings("p").theme == "dark"`; spec Q: `ensure load_settings("q") == { theme: "light", size: 12 }`; implementation `n -> case n == "p" { 'true -> { theme: "dark", size: 10 }, 'false -> { theme: "light", size: 12 } }` | P: `(String) -> { theme: String \| ρ }`; Q: `(String) -> { theme: String, size: Num \| ∅ }` | `load_settings : (String) -> { theme: String, size: Num }`; the implementation is accepted |
+| A15 | In one spec: `ensure intdivmod(7, 2).div == 3` and `ensure intdivmod(7, 2).mod == 1`; implementation `(a, b) -> { div: (a - a % b) / b, mod: a % b }` | `(Num, Num) -> { div: Num \| ρ1 }` and `(Num, Num) -> { mod: Num \| ρ2 }` | `intdivmod : (Num, Num) -> { div: Num, mod: Num }`; the implementation is accepted |
 
 Notes:
 
