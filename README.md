@@ -98,8 +98,16 @@ The suites are in `test/`:
 - `test_scheme.ml` checks how signatures are printed.
 - `test_lower.ml` checks lowering to the formal core, and every file under
   `examples/` must lower without errors or warnings.
-- `test_ty.ml`, `test_unify.ml`, `test_infer.ml`, and `test_usage.ml` check
-  types, unification, inference, and usage.
+- `test_ty.ml` checks inference types and how they are printed.
+- `test_unify.ml` checks unification: types, records and rows, label sets,
+  and rigid variables.
+- `test_infer.ml` checks type inference for expressions and structs.
+- `test_usage.ml` checks usage types: freezing, defaulting empty lists to
+  `Never`, and printing in the formal core's notation.
+
+`dune test` prints each suite compactly, as a row of dots, one per test case
+(`ALCOTEST_COMPACT`, set in `test/dune`). To see every test case by name,
+run a suite directly, as above.
 
 ### Editor support
 

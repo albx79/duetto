@@ -1,3 +1,10 @@
+; Compact output under `dune test`: a row of dots per suite. Running a
+; suite directly still lists every test case.
+(env
+ (_
+  (env-vars
+   (ALCOTEST_COMPACT true))))
+
 (library
  (name test_support)
  (modules fixture_args))
@@ -19,10 +26,10 @@
   (run %{test} --fixtures %{deps}))
  (libraries duetto alcotest test_support))
 
- (test
-  (name test_num)
-  (modules test_num)
-  (libraries duetto alcotest))
+(test
+ (name test_num)
+ (modules test_num)
+ (libraries duetto alcotest))
 
 (test
  (name test_scheme)
