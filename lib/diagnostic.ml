@@ -168,6 +168,16 @@ type error =
       handler_kind: handler_kind;
     }
 
+  (* Signature extraction (lib/extract.ml). Dedicated explanations follow
+     in step 6c; these retain the field and the conflicting observations. *)
+  | Unused_field of { name: string; position: position }
+  | Extraction_conflict of {
+      name: string;
+      position: position;
+      path: string;
+      observations: (string * position) list;
+    }
+
 exception Error of error
 
 type warning =
@@ -381,6 +391,15 @@ let string_of_error = function
       Printf.sprintf "The label '%s from %s can reach '%s' at %s, which does not accept it"
         label (string_of_position origin) name (string_of_position handler)
 
+  | Unused_field { name; position } ->
+      Printf.sprintf "No spec uses '%s', declared at %s" name (string_of_position position)
+
+  | Extraction_conflict { name; position; path; observations } ->
+      let observations = List.map (fun (title, at) ->
+          Printf.sprintf "spec '%s' at %s" title (string_of_position at)) observations in
+      Printf.sprintf "No usage of '%s', declared at %s, supplies a signature compatible with every usage: %s (%s)"
+        name (string_of_position position) path (String.concat "; " observations)
+
 let string_of_warning = function
   | Repeated_union_member { member; position } ->
       Printf.sprintf "The union at %s contains %s more than once"
@@ -388,4 +407,3 @@ let string_of_warning = function
   | Unreachable_branch { label; position } ->
       Printf.sprintf "The case at %s has a branch for '%s, which never reaches it"
         (string_of_position position) label
-

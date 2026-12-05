@@ -71,6 +71,38 @@ let built usages i =
   | Ok c -> c
   | Error e -> Alcotest.failf "%s" (reason_to_string e.reason)
 
+let prepare src =
+  let core = fst (Duetto.Lower.file (Duetto.Parse.parse (Lexing.from_string src))) in
+  core, fst (Duetto.Spec.file core)
+
+let selected_signatures src =
+  let core, usages = prepare src in
+  let before = Marshal.to_string usages [] in
+  let selected = E.file core usages in
+  Alcotest.(check string) "selection preserves usages" before (Marshal.to_string usages []);
+  List.map (fun (c : E.candidate) -> c.usage.field.name, Duetto.Scheme.to_string c.scheme) selected
+
+let accepts name src expected = test name (fun () ->
+    Alcotest.(check (list (pair string string))) "signatures" expected (selected_signatures src))
+
+let rejects name src = test name (fun () ->
+    let core, usages = prepare src in
+    let before = Marshal.to_string usages [] in
+    (match E.file core usages with
+     | _ -> Alcotest.fail "expected extraction conflict"
+     | exception Duetto.Diagnostic.Error (Duetto.Diagnostic.Extraction_conflict e) ->
+         Alcotest.(check bool) "path" true (e.path <> "");
+         Alcotest.(check bool) "observations" true (e.observations <> [])
+     | exception Duetto.Diagnostic.Error e ->
+         Alcotest.failf "wrong error: %s" (Duetto.Diagnostic.string_of_error e));
+    Alcotest.(check string) "failed selection preserves usages" before (Marshal.to_string usages []))
+
+let exact_error name src expected = test name (fun () ->
+    match selected_signatures src with
+    | _ -> Alcotest.fail "expected error"
+    | exception Duetto.Diagnostic.Error e ->
+        Alcotest.(check string) "message" expected (Duetto.Diagnostic.string_of_error e))
+
 let () =
   Alcotest.run "extract" [ ("formal core", [
     check "A1" "answer: () -> 0, spec A1 { x = answer(), ensure x == 42 }" "answer"
@@ -255,4 +287,116 @@ let () =
       | Error e ->
           Alcotest.(check (list int)) "contributors" [ 2; 9 ]
             (List.map (fun (u : Duetto.Spec.usage) -> u.at.column) e.contributors));
+  ]); ("selection", [
+    accepts "A1" "answer: () -> 0, spec s { ensure answer() == 42 }" [ "answer", "() -> Num" ];
+    accepts "A2" "greet: p -> 0, spec s { ensure greet({ name: \"Ada\" }) == \"Hello\" }"
+      [ "greet", "({ name: String }) -> String" ];
+    accepts "A3 selects the generic row"
+      "greet: p -> 0, spec s { ensure greet({ name: \"Ada\" }) == \"Hello\", p = some({ name: String, .. }), ensure greet(p) == \"Hello\" }"
+      [ "greet", "({ name: String, .. }) -> String" ];
+    accepts "A4" "identity: x -> x, spec s { x = some(?A), ensure identity(x) == x }"
+      [ "identity", "(?X) -> X" ];
+    accepts "A5 across specs"
+      "identity: x -> x, spec P { ensure identity(5) == 5 }, spec Q { x = some(?A), ensure identity(x) == x }"
+      [ "identity", "(?X) -> X" ];
+    accepts "A6" "f: x -> 0, spec s { ensure f('true) == 1, ensure f('false) == 0 }"
+      [ "f", "('true | 'false) -> Num" ];
+    accepts "A7 selects the more general relationship"
+      "pick: (x, y) -> x, spec P { x = some(?A), ensure pick(x, x) == x }, spec Q { y = some(?A), z = some(?B), ensure pick(y, z) == y }"
+      [ "pick", "(?X, ?Y) -> X" ];
+    accepts "A7 with the specs reversed"
+      "pick: (x, y) -> x, spec Q { y = some(?A), z = some(?B), ensure pick(y, z) == y }, spec P { x = some(?A), ensure pick(x, x) == x }"
+      [ "pick", "(?X, ?Y) -> X" ];
+    accepts "A8 skips the unconstrained candidate"
+      "reverse: xs -> xs, spec P { xs = some([Num]), ensure length(reverse(xs)) == length(xs) }, spec Q { ensure reverse([1, 2]) == [2, 1] }"
+      [ "reverse", "([Num]) -> [Num]" ];
+    accepts "A9" "empty: () -> [], spec s { ensure empty() == [] }" [ "empty", "() -> [Never]" ];
+    accepts "A11" "f: x -> 1, spec s { x = 'a, y = case x { 'a -> 1, 'b -> 2 }, ensure f(x) == 1 }"
+      [ "f", "('a) -> Num" ];
+    accepts "A12" "same: (a, b) -> a == b, spec s { ensure same(1, 1) == 'true, ensure same(1, 2) == 'false }"
+      [ "same", "(Num, Num) -> 'true | 'false" ];
+    accepts "A13" "mk: () -> 0, spec s { c = mk(), ensure c.compare(1, 1) == 'eq, ensure c.compare(1, 2) == 'lt }"
+      [ "mk", "() -> { compare: (Num, Num) -> 'eq | 'lt }" ];
+    accepts "A14 selects the complete result"
+      "load_settings: n -> 0, spec P { ensure load_settings(\"p\").theme == \"dark\" }, spec Q { ensure load_settings(\"q\") == { theme: \"light\", size: 12 } }"
+      [ "load_settings", "(String) -> { theme: String, size: Num }" ];
+    accepts "A15" "intdivmod: (a, b) -> 0, spec s { ensure intdivmod(7, 2).div == 3, ensure intdivmod(7, 2).mod == 1 }"
+      [ "intdivmod", "(Num, Num) -> { div: Num, mod: Num }" ];
+    accepts "R14 must still pass extraction"
+      "f: x -> 0, g: x -> 0, spec P { ensure f(1) == \"one\" }, spec Q { ensure g(2) == 4 }, spec R { ensure g(f(1)) == 4 }"
+      [ "f", "(Num) -> String"; "g", "(Num) -> Num" ];
+    accepts "generic agreement inside a joined field"
+      "wrap: x -> { value: x }, spec s { x = some(?A), ensure wrap(x).value == x, ensure wrap(1).value == 1 }"
+      [ "wrap", "(?X) -> { value: X }" ];
+    accepts "generic agreement inside a joined field in reverse order"
+      "wrap: x -> { value: x }, spec s { ensure wrap(1).value == 1, x = some(?A), ensure wrap(x).value == x }"
+      [ "wrap", "(?X) -> { value: X }" ];
+    accepts "generic agreement inside a nested joined field"
+      "wrap: x -> 0, spec s { x = some(?A), ensure wrap(x).value == [x], ensure wrap(1).value == [1] }"
+      [ "wrap", "(?X) -> { value: [X] }" ];
+    accepts "generic row agreement inside a returned function"
+      "mk: () -> 0, spec s { x = some({ a: Num, .. }), ensure mk().f(x) == 1, ensure mk().f({ a: 2, b: \"s\" }) == 2 }"
+      [ "mk", "() -> { f: ({ a: Num, .. }) -> Num }" ];
+    accepts "only public fields need signatures"
+      "local = x -> x, f: x -> local(x), spec s { ensure f(1) == 1 }"
+      [ "f", "(Num) -> Num" ];
+    accepts "an empty file has no signatures" "" [];
+    test "first compatible candidate wins" (fun () ->
+      let core, usages = prepare "f: x -> x, spec P { ensure f(1) == 1 }, spec Q { ensure f(2) == 2 }" in
+      let c = List.hd (E.file core usages) in
+      Alcotest.(check bool) "first usage" true (c.usage == List.hd usages));
+    test "selected metadata survives" (fun () ->
+      let core, usages = prepare "empty: () -> [], spec s { ensure empty() == [] }" in
+      let c = List.hd (E.file core usages) in
+      Alcotest.(check bool) "empty-list origin" true
+        (List.exists (fun (o : E.origin) -> o.path = [ Result; Element ]) c.empty_lists));
+    test "file output follows declaration order" (fun () ->
+      Alcotest.(check (list (pair string string))) "ordered fields"
+        [ "f", "(Num) -> Num"; "g", "(String) -> String" ]
+        (selected_signatures "f: x -> x, g: x -> x, spec s { ensure g(\"s\") == \"s\", ensure f(1) == 1 }"));
+  ]); ("extraction conflicts", [
+    rejects "R1" "f: x -> x, spec s { ensure f(1) == 1, ensure f(\"a\") == \"a\" }";
+    rejects "R2" "greet: p -> 0, spec s { ensure greet({ name: \"Ada\" }) == \"Hi\", ensure greet({ name: \"Ada\", age: 3 }) == \"Hi\" }";
+    rejects "R3" "rev: xs -> xs, spec P { xs = some([?A]), ensure rev(xs) == xs }, spec Q { ensure rev(1) == 1 }";
+    rejects "R7" "f: x -> 0, spec P { ensure f(1) == 'foo }, spec Q { ensure case f(2) { 'a -> 1, 'b -> 2 } == 1 }";
+    rejects "R10" "pick: (x, y) -> x, spec P { x = some(?A), ensure pick(x, x) == x }, spec Q { ensure pick(1, \"a\") == 1 }";
+    rejects "R11" "const_: (x, y) -> x, spec P { x = some(?A), ensure const_(x, 1) == x }, spec Q { y = some(?B), ensure const_(1, y) == 1 }";
+    rejects "R13" "f: x -> x, spec s { x = some(?A), y = f(x) }";
+    rejects "R16" "reverse: xs -> xs, spec s { xs = some([Num]), ensure length(reverse(xs)) == length(xs) }";
+    rejects "R23" "load_settings: p -> 0, spec P { ensure load_settings(\"p\").color == \"red\" }, spec Q { ensure load_settings(\"q\") == { theme: \"light\", size: 12 } }";
+    rejects "R24" "f: x -> 0, spec P { ensure f(1) == { ok: 1 } }, spec Q { ensure f(0) == { err: \"zero\" } }";
+    rejects "R25" "load_settings: p -> 0, spec s { ensure load_settings(\"p\").size == 1, ensure load_settings(\"q\").size == \"big\" }";
+    rejects "R26" "f: x -> 0, spec P { ensure f('true) == 1 }, spec Q { ensure f('false) == 0 }";
+    rejects "R27" "intdivmod: (a, b) -> 0, spec P { ensure intdivmod(7, 2).div == 3 }, spec Q { ensure intdivmod(7, 2).mod == 1 }";
+    rejects "R28" "same: (a, b) -> a == b, spec P { ensure same(1, 1) == 'true }, spec Q { ensure same(1, 2) == 'false }";
+    rejects "generic joined fields preserve relationships"
+      "wrap: x -> 0, spec s { x = some(?A), ensure wrap(x).value == x, ensure wrap(1).value == \"wrong\" }";
+    test "a candidate must match its own usage after joining" (fun () ->
+      let r = fresh_row ~level:1 ~lacks:(Names.of_list [ "a"; "b" ]) in
+      let first = usage (fn (record [
+          "left", Record ([ "a", Num ], r); "right", Record ([ "b", Num ], r) ])) in
+      let second = usage (fn (record [ "left", record [ "x", String ] ])) in
+      (* Joining adds x only to left. The candidate's own shared tail r
+         would have to be both {x: String} and empty. *)
+      match E.select first.field [ first; second ] with
+      | Error (E.No_candidate (_, E.Incompatible e :: _)) ->
+          Alcotest.(check bool) "self mismatch" true (e.candidate.usage == first && e.usage == first)
+      | _ -> Alcotest.fail "expected the first candidate to fail its own usage");
+    test "all failed candidate attempts retain evidence" (fun () ->
+      let _, usages = prepare "f: x -> x, spec P { ensure f(1) == 1 }, spec Q { ensure f(\"s\") == \"s\" }" in
+      match E.select (List.hd usages).field usages with
+      | Error (E.No_candidate (_, [ E.Incompatible first; E.Incompatible second ])) ->
+          Alcotest.(check bool) "first candidate and conflicting usage" true
+            (first.candidate.usage == List.nth usages 0 && first.usage == List.nth usages 1);
+          Alcotest.(check bool) "second candidate and conflicting usage" true
+            (second.candidate.usage == List.nth usages 1 && second.usage == List.nth usages 0)
+      | _ -> Alcotest.fail "expected both matching failures");
+  ]); ("messages", [
+    exact_error "R8" "helper: x -> x" "No spec uses 'helper', declared at :1:1";
+    exact_error "unused fields are checked before candidate conflicts"
+      "f: x -> x, helper: x -> x, spec s { ensure f(1) == 1, ensure f(\"s\") == \"s\" }"
+      "No spec uses 'helper', declared at :1:12";
+    exact_error "generic conflict names both observations"
+      "f: x -> x,\nspec P { ensure f(1) == 1 },\nspec Q { ensure f(\"s\") == \"s\" }"
+      "No usage of 'f', declared at :1:1, supplies a signature compatible with every usage: parameter 1 (spec 'P' at :2:17; spec 'Q' at :3:17)";
   ]) ]

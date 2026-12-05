@@ -22,7 +22,8 @@ section 7.4:
 | 5b | Usage types: freezing, empty-list defaulting, the section 8 notation (`lib/usage.ml`) | done |
 | 5c | Spec elaboration (`lib/spec.ml`) | done |
 | 6a | Candidate signatures: paths, joins and completeness (`lib/extract.ml`) | done |
-| 6b–6c | Extraction: matching, choice and diagnostics | planned below |
+| 6b | Extraction: matching, choice and generic diagnostics (`lib/extract.ml`) | done |
+| 6c | Dedicated extraction diagnostics | planned below |
 | 7 | Production checking and the pipeline | planned below |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
@@ -136,10 +137,12 @@ diagnostics.
   the joint walk itself, not by editing `U*`: at a joined record, each
   field's type is built from the tuple of usages that have the field, and
   those must agree (R25).
-- **Matching** (`U ⊑ σ`) walks a usage against a signature with two
-  tables: generalization variables of `σ` to subterms of `U`, and flexible
-  variables of `U` to subterms of `σ`. A variable seen again must map to an
-  equal subterm. This is read-only, so it cannot disturb frozen usages.
+- **Matching** (`U ⊑ σ`) uses a private constraint graph for each
+  usage/candidate pair. Signature variables and usage flexible variables
+  have separate namespaces, with shared bindings within one comparison.
+  Repeated occurrences resolve through those bindings, with occurs checks
+  and row lacks constraints. Frozen usages and candidate schemes are only
+  read; no matching state survives into another comparison.
 - **Signatures** are `Scheme.t`, printed with `Scheme.to_string`.
 - **Where `Never` came from.** A signature `Never` that came from
   empty-list defaulting needs a dedicated message in step 7 (R20). The
@@ -150,7 +153,7 @@ diagnostics.
 | Sub-step | Content | Tested by |
 | --- | --- | --- |
 | 6a (done) | Paths, the joint walk, `σ(U*)` with label and row joins, the fully-constrained test | one-spec cases: A1-A4, A6, A9, A11-A13, A15; R13, R16 and R25 have no constructible candidate |
-| 6b | Matching (`U ⊑ σ`) and the choice of `U*`; "no spec uses f" (R8) | A5, A7, A8, A14; R1-R3, R7, R8, R10, R11, R23, R24, R26-R28 rejected with a generic conflict message |
+| 6b (done) | Matching (`U ⊑ σ`) and the choice of `U*`; "no spec uses f" (R8) | A5, A7, A8, A14; R1-R3, R7, R8, R10, R11, R23, R24, R26-R28 rejected with a generic conflict message |
 | 6c | Dedicated messages | the exact reasons of section 8.2 for every extraction-stage R case |
 
 ### Step 6a: implemented
@@ -169,8 +172,9 @@ candidate, and only 6b can select the generic one.
   relationships. Its flexible type variables cannot be filled from peers.
   Positive record joins can introduce fields absent from that usage;
   those fields are built recursively from their contributing usages.
-- Joined fields are checked for structural agreement. Consistent
-  substitutions over an entire usage remain part of 6b's matching.
+- Joined fields are checked for definite concrete conflicts. Generic
+  agreement and consistent substitutions over an entire usage are checked
+  by 6b's matcher, including inside joined fields (formal core, 6.2).
 - A candidate carries its `Scheme.t`, joined-record paths, source usages
   for its parts, and paths where `Never` came from empty-list defaulting.
   Defaulting provenance is read from the frozen variable's existing
@@ -178,6 +182,36 @@ candidate, and only 6b can select the generic one.
 - Construction only reads frozen usages. `test/test_extract.ml` checks
   signatures and rejection paths, nested joins and polarity, scope,
   rigid identities and lacks sets, provenance, and unchanged usage graphs.
+
+### Step 6b: implemented
+
+- `Extract.compatible candidate usage` returns `Ok ()` or a mismatch with
+  both observations, a path, a reason and an earlier binding path when
+  available. Each comparison gets its own private type and row bindings.
+- Label matching uses bounded sets: a candidate set `S` is fixed with
+  both bounds equal to `S`; a negative usage contributes its lower bound;
+  a positive usage contributes its lower and upper bounds to the lower
+  constraint, and retains its upper constraint. This implements inclusion
+  at negative positions and equality with a present upper bound at positive
+  positions. Instantiations of generalized types can also solve consistent
+  label constraints across occurrences.
+- Positive usage `Never` contributes a fresh unconstrained term. Negative
+  usage `Never` and signature `Never` remain concrete. Joined closed rows
+  match open observations by binding their tails to the unobserved
+  remainder; repeated tails must agree and all lacks sets are enforced.
+- `Extract.select field usages` tries candidates in source order and
+  returns the first matching every usage, including itself. On failure it
+  retains each attempt's construction rejection or first mismatch for 6c.
+  `Extract.field` renders a generic diagnostic and raises `Diagnostic.Error`.
+- `Extract.file core usages` first checks that every public field has a
+  usage, then returns selected candidates in declaration order. It reads
+  already-elaborated usages; it does not re-type specs or check production.
+  The caller retains elaboration warnings.
+- `test/test_match.ml` checks substitutions, bounded label sets, polarity,
+  `Never`, row remainders, lacks sets, occurs checks and input immutability.
+  `test/test_extract.ml` also checks signature selection, all extraction
+  rejection cases, source ordering, provenance, generic joined fields and
+  generic messages. R14 passes extraction and remains a step 7 re-check.
 
 ### Messages (6c)
 
