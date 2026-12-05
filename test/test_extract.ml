@@ -1,0 +1,258 @@
+open Duetto.Ty
+module E = Duetto.Extract
+open E.Path
+
+let test name f = Alcotest.test_case name `Quick f
+
+let elaborate src =
+  fst (Duetto.Spec.file (fst (Duetto.Lower.file (Duetto.Parse.parse (Lexing.from_string src)))))
+
+let step_to_string = function
+  | Parameter i -> "parameter " ^ string_of_int i
+  | Result -> "result"
+  | Element -> "element"
+  | Field f -> "field " ^ f
+
+let reason_to_string = function
+  | E.Unconstrained_type -> "unconstrained type"
+  | E.Unconstrained_row -> "unconstrained row"
+  | E.Empty_labels -> "empty labels"
+  | E.Defaulted_result -> "defaulted result"
+  | E.Label_bounds labels -> "unhandled: " ^ String.concat ", " labels
+  | E.Record_fields -> "record fields disagree"
+  | E.Field_types -> "field types disagree"
+
+let outcome = Alcotest.testable
+    (fun fmt -> function
+       | Ok signature -> Format.fprintf fmt "signature %s" signature
+       | Error (path, reason) -> Format.fprintf fmt "%s at %s"
+           (reason_to_string reason) (String.concat "/" (List.map step_to_string path)))
+    (=)
+
+let summarize = function
+  | Ok (c : E.candidate) -> Ok (Duetto.Scheme.to_string c.scheme)
+  | Error (e : E.rejection) -> Error (e.path, e.reason)
+
+let check_usages usages expected =
+  (* Compare the actual graphs, not just their printed types: changing a
+     link, bound, lacks set or provenance flag would violate freezing. *)
+  let before = Marshal.to_string usages [] in
+  let first = List.map summarize (E.candidates usages) in
+  Alcotest.(check (list outcome)) "candidates" expected first;
+  let second = List.map summarize (E.candidates usages) in
+  Alcotest.(check (list outcome)) "repeatable" first second;
+  Alcotest.(check string) "frozen usages unchanged" before (Marshal.to_string usages [])
+
+let check name src field expected = test name (fun () ->
+    let usages = elaborate src |> List.filter (fun (u : Duetto.Spec.usage) -> u.field.name = field) in
+    check_usages usages expected)
+
+let ok s = Ok s
+let error path reason = Error (path, reason)
+
+let at column = { Duetto.Position.filename = ""; line = 1; column }
+let handler = { at = at 1; kind = Duetto.Diagnostic.Case }
+let var () = fresh_var ~level:1
+let labels ?(upper = []) lower =
+  fresh_labels ~lower:(List.map (fun l -> (l, at 1)) lower)
+    ~upper:(List.map (fun ls -> (ls, handler)) upper) ()
+let record fields = Record (fields, fresh_row ~level:1 ~lacks:(Names.of_list (List.map fst fields)))
+let exact fields = Record (fields, Closed)
+let fn result = Function ([ exact [] ], result)
+let rigid name = fresh_rigid ~name ~scope:"this spec"
+
+let usage ?(spec = 0) ?(field = 0) ?(column = 1) ty : Duetto.Spec.usage =
+  let loc = { Duetto.Ast.start_pos = at column; end_pos = at column } in
+  { field = { id = field; name = "f"; loc }; spec; spec_title = "s";
+    at = at column; ty = Duetto.Usage.freeze ty }
+
+let built usages i =
+  match E.candidate ~usages (List.nth usages i) with
+  | Ok c -> c
+  | Error e -> Alcotest.failf "%s" (reason_to_string e.reason)
+
+let () =
+  Alcotest.run "extract" [ ("formal core", [
+    check "A1" "answer: () -> 0, spec A1 { x = answer(), ensure x == 42 }" "answer"
+      [ ok "() -> Num" ];
+    check "A2" "greet: p -> p.name, spec A2 { x = greet({ name: \"Ada\" }), ensure x == \"Hello, Ada\" }"
+      "greet" [ ok "({ name: String }) -> String" ];
+    (* Construction alone cannot choose between these candidates. 6b's
+       matching must reject the first and select the generic second. *)
+    check "A3: both candidates"
+      "greet: p -> p.name, spec A3 { x = greet({ name: \"Ada\" }), ensure x == \"Hello, Ada\", p = some({ name: String, .. }), ensure greet(p) == \"Hello, \" ++ p.name }"
+      "greet" [ ok "({ name: String }) -> String"; ok "({ name: String, .. }) -> String" ];
+    check "A4" "identity: x -> x, spec A4 { x = some(?A), ensure identity(x) == x }" "identity"
+      [ ok "(?X) -> X" ];
+    check "A5: structure remains candidate-specific"
+      "identity: x -> x, spec s { x = some(?A), ensure identity(x) == x, ensure identity(5) == 5 }"
+      "identity" [ ok "(?X) -> X"; ok "(Num) -> Num" ];
+    check "A6" "f: x -> 0, spec A6 { ensure f('true) == 1, ensure f('false) == 0 }" "f"
+      [ ok "('true | 'false) -> Num"; ok "('true | 'false) -> Num" ];
+    check "A8: a peer cannot fill the candidate's hole"
+      "reverse: xs -> xs, spec s { xs = some([Num]), ensure length(reverse(xs)) == length(xs), ensure reverse([1, 2]) == [2, 1] }"
+      "reverse" [ error [ Result; Element ] E.Unconstrained_type; ok "([Num]) -> [Num]" ];
+    check "A9" "empty: () -> [], spec A9 { ensure empty() == [] }" "empty"
+      [ ok "() -> [Never]" ];
+    check "A11" "f: x -> 1, spec A11 { x = 'a, y = case x { 'a -> 1, 'b -> 2 }, ensure f(x) == 1 }" "f"
+      [ ok "('a) -> Num" ];
+    check "A12" "same: (a, b) -> a == b, spec A12 { ensure same(1, 1) == 'true, ensure same(1, 2) == 'false }"
+      "same" [ ok "(Num, Num) -> 'true | 'false"; ok "(Num, Num) -> 'true | 'false" ];
+    check "A13" "mk: () -> 0, spec A13 { c = mk(), ensure c.compare(1, 1) == 'eq, ensure c.compare(1, 2) == 'lt }"
+      "mk" [ ok "() -> { compare: (Num, Num) -> 'eq | 'lt }" ];
+    check "A15" "intdivmod: (a, b) -> 0, spec A15 { ensure intdivmod(7, 2).div == 3, ensure intdivmod(7, 2).mod == 1 }"
+      "intdivmod" [ ok "(Num, Num) -> { div: Num, mod: Num }"; ok "(Num, Num) -> { div: Num, mod: Num }" ];
+    check "R13" "f: x -> x, spec R13 { x = some(?A), y = f(x) }" "f"
+      [ error [ Result ] E.Unconstrained_type ];
+    check "R16" "reverse: xs -> xs, spec R16 { xs = some([Num]), ensure length(reverse(xs)) == length(xs) }"
+      "reverse" [ error [ Result; Element ] E.Unconstrained_type ];
+    check "R25" "load_settings: p -> 0, spec R25 { ensure load_settings(\"p\").size == 1, ensure load_settings(\"q\").size == \"big\" }"
+      "load_settings" [ error [ Result; Field "size" ] E.Field_types; error [ Result; Field "size" ] E.Field_types ];
+  ]); ("joins and completeness", [
+    check "exact and open observations in one spec"
+      "f: () -> 0, spec s { ensure f().theme == \"dark\", ensure f() == { theme: \"light\", size: 12 } }"
+      "f" [ ok "() -> { theme: String, size: Num }"; ok "() -> { theme: String, size: Num }" ];
+    check "an exact observation fixes the fields"
+      "f: () -> 0, spec s { ensure f().color == \"red\", ensure f() == { size: 12 } }"
+      "f" [ error [ Result ] E.Record_fields; error [ Result ] E.Record_fields ];
+    check "different exact shapes cannot be joined"
+      "f: () -> 0, spec s { ensure f() == { ok: 1 }, ensure f() == { err: \"e\" } }"
+      "f" [ error [ Result ] E.Record_fields; error [ Result ] E.Record_fields ];
+    check "field order is irrelevant"
+      "f: () -> 0, spec s { ensure f() == { a: 1, b: \"s\" }, ensure f() == { b: \"t\", a: 2 } }"
+      "f" [ ok "() -> { a: Num, b: String }"; ok "() -> { a: Num, b: String }" ];
+    check "nested records join recursively"
+      "f: () -> 0, spec s { ensure f().inner.a == 1, ensure f().inner.b == \"s\" }"
+      "f" [ ok "() -> { inner: { a: Num, b: String } }"; ok "() -> { inner: { a: Num, b: String } }" ];
+    check "labels within joined fields are joined"
+      "f: () -> 0, spec s { ensure f().tag == 'a, ensure f().tag == 'b }"
+      "f" [ ok "() -> { tag: 'a | 'b }"; ok "() -> { tag: 'a | 'b }" ];
+    check "negative records keep their own shapes"
+      "f: x -> 0, spec s { ensure f({ a: 1 }) == 0, ensure f({ a: 1, b: 2 }) == 0 }"
+      "f" [ ok "({ a: Num }) -> Num"; ok "({ a: Num, b: Num }) -> Num" ];
+    check "positive label upper bounds must all cover the join"
+      "f: () -> 0, spec s { ensure f() == 'foo, ensure case f() { 'a -> 1, 'b -> 2 } == 1 }"
+      "f" [ error [ Result ] (E.Label_bounds [ "foo" ]); error [ Result ] (E.Label_bounds [ "foo" ]) ];
+    check "handled labels contribute to a positive position"
+      "f: () -> 0, spec s { ensure case f() { 'a -> 1, 'b -> 2 } == 1 }"
+      "f" [ ok "() -> 'a | 'b" ];
+    check "some labels are sources"
+      "f: x -> 0, spec s { x = some('a | 'b), ensure f(x) == 1 }"
+      "f" [ ok "('a | 'b) -> Num" ];
+    check "an entire defaulted result is not a never-returning function"
+      "f: () -> 0, spec s { ensure [f()] == [] }"
+      "f" [ error [ Result ] E.Defaulted_result ];
+    check "passing a field to a field leaves it unconstrained"
+      "apply: (f, x) -> f(x), g: x -> x, spec s { ensure apply(g, 1) == 1 }"
+      "g" [ error [] E.Unconstrained_type ];
+    test "labels with no bounds" (fun () ->
+      check_usages [ usage (fn (labels [])) ] [ error [ Result ] E.Empty_labels ]);
+    test "negative upper bounds alone do not constrain labels" (fun () ->
+      check_usages [ usage (Function ([ labels ~upper:[ [ "a" ] ] [] ], Num)) ]
+        [ error [ Parameter 0 ] E.Empty_labels ]);
+    test "a peer can supply bounds to an empty label position" (fun () ->
+      check_usages [ usage (fn (labels [])); usage (fn (labels [ "a" ])) ]
+        [ ok "() -> 'a"; ok "() -> 'a" ]);
+    test "effective upper bounds are intersections" (fun () ->
+      check_usages [ usage (fn (labels ~upper:[ [ "a"; "b" ]; [ "a"; "c" ] ] [])) ]
+        [ ok "() -> 'a" ]);
+    test "flexible negative rows remain unconstrained" (fun () ->
+      check_usages [ usage (Function ([ record [ "a", Num ] ], Num)) ]
+        [ error [ Parameter 0 ] E.Unconstrained_row ]);
+    test "callback parameters flip polarity twice" (fun () ->
+      let callback tag name = Function ([ labels ~upper:[ [ "a"; "b" ] ] [ tag ]; record [ name, Num ] ], Num) in
+      let make tag name = usage (Function ([ callback tag name ], Num)) in
+      let expected = "(('a | 'b, { x: Num, y: Num }) -> Num) -> Num" in
+      check_usages [ make "a" "x"; make "b" "y" ] [ ok expected; ok expected ]);
+    test "returned function parameters are negative" (fun () ->
+      let make tag = usage (fn (Function ([ labels ~upper:[ [ "a"; "b"; "extra" ] ] [ tag ] ], Num))) in
+      check_usages [ make "a"; make "b" ]
+        [ ok "() -> ('a | 'b) -> Num"; ok "() -> ('a | 'b) -> Num" ]);
+    test "a flexible peer contributes no descendants" (fun () ->
+      check_usages [ usage (var ()); usage (fn (record [ "a", Num ])) ]
+        [ error [] E.Unconstrained_type; ok "() -> { a: Num }" ]);
+    test "an existing joined field cannot have its hole filled" (fun () ->
+      check_usages [ usage (fn (record [ "a", var () ])); usage (fn (record [ "a", Num ])) ]
+        [ error [ Result; Field "a" ] E.Unconstrained_type; ok "() -> { a: Num }" ]);
+    test "an added field is built from informative contributors" (fun () ->
+      check_usages [ usage (fn (record [ "a", Num ])); usage (fn (record [ "b", var () ]));
+                     usage (fn (record [ "b", String ])) ]
+        [ ok "() -> { a: Num, b: String }"; error [ Result; Field "b" ] E.Unconstrained_type;
+          ok "() -> { a: Num, b: String }" ]);
+    test "an added field with only holes rejects the candidate" (fun () ->
+      check_usages [ usage (fn (record [ "a", Num ])); usage (fn (record [ "b", var () ])) ]
+        [ error [ Result; Field "b" ] E.Unconstrained_type; error [ Result; Field "b" ] E.Unconstrained_type ]);
+    test "conflicts inside added fields retain their path" (fun () ->
+      let make field = usage (fn (record [ field ])) in
+      check_usages [ make ("a", Num); make ("b", List Num); make ("b", List String) ]
+        (List.init 3 (fun _ -> error [ Result; Field "b"; Element ] E.Field_types)));
+    test "a nested flexible row can absorb an exact parameter's fields" (fun () ->
+      let make param = usage (fn (record [ "g", Function ([ param ], Num) ])) in
+      let usages = [ make (exact [ "a", Num; "b", String ]); make (record [ "a", Num ]) ] in
+      let c = built usages 0 in
+      Alcotest.(check string) "signature" "() -> { g: ({ a: Num, b: String }) -> Num }"
+        (Duetto.Scheme.to_string c.scheme));
+    test "absorbing fields still respects flexible-row lacks" (fun () ->
+      let make param = usage (fn (record [ "g", Function ([ param ], Num) ])) in
+      let tail = fresh_row ~level:1 ~lacks:(Names.of_list [ "a"; "b" ]) in
+      let usages = [ make (exact [ "a", Num; "b", String ]); make (Record ([ "a", Num ], tail)) ] in
+      Alcotest.check outcome "lacks conflict" (error [ Result; Field "g"; Parameter 0 ] E.Field_types)
+        (summarize (E.candidate ~usages (List.hd usages))));
+  ]); ("scope and provenance", [
+    test "joins do not cross spec or field boundaries" (fun () ->
+      let usages = [ usage (fn (labels [ "a" ])); usage ~spec:1 (fn (labels [ "b" ]));
+                     usage ~field:1 (fn (labels [ "c" ])) ] in
+      check_usages usages [ ok "() -> 'a"; ok "() -> 'b"; ok "() -> 'c" ]);
+    test "record joins do not cross spec boundaries" (fun () ->
+      check_usages [ usage (fn (record [ "a", Num ])); usage ~spec:1 (fn (record [ "b", Num ])) ]
+        [ ok "() -> { a: Num }"; ok "() -> { b: Num }" ]);
+    test "the same rigid variable survives an added field" (fun () ->
+      let a = rigid "A" in
+      check_usages [ usage (Function ([ a ], record [ "one", a ]));
+                     usage (Function ([ a ], record [ "two", a ])) ]
+        [ ok "(?X) -> { one: X, two: X }"; ok "(?X) -> { one: X, two: X }" ]);
+    test "distinct rigids with the same spelling stay distinct" (fun () ->
+      let a = rigid "A" and b = rigid "A" in
+      check_usages [ usage (Function ([ a; b ], a)) ] [ ok "(?X, ?Y) -> X" ]);
+    test "rigid rows are preserved and prevent joining" (fun () ->
+      let r = fresh_rigid_row ~name:"R" ~lacks:(Names.of_list [ "id"; "name" ]) ~scope:"this spec" () in
+      let t = Record ([ "id", Num ], r) in
+      let usages = [ usage (Function ([ t ], t)); usage (Function ([ t ], record [ "id", Num ])) ] in
+      check_usages usages [ ok "({ id: Num, ..?R }) -> { id: Num, ..R }"; error [ Result ] E.Unconstrained_row ];
+      let c = built usages 0 in
+      Alcotest.(check (list (list string))) "all lacks retained" [ [ "id"; "name" ] ] (List.map snd c.scheme.lacks);
+      Alcotest.(check int) "no joined rows" 0 (List.length c.joined_records));
+    test "extra lacks from some survive extraction" (fun () ->
+      let usages = elaborate
+          "f: x -> 0, spec s { p = some({ name: String, ..?R }), q = some({ id: Num, ..R }), ensure f(q) == 0 }" in
+      let c = built usages 0 in
+      Alcotest.(check (list (list string))) "lacks" [ [ "id"; "name" ] ] (List.map snd c.scheme.lacks));
+    test "joins and added fields retain their supplying usages" (fun () ->
+      let usages = [ usage ~column:2 (fn (record [ "div", Num ]));
+                     usage ~column:9 (fn (record [ "mod", Num ])) ] in
+      let c = built usages 0 in
+      Alcotest.(check bool) "joined result" true (List.mem [ Result ] c.joined_records);
+      let origin = List.find (fun (o : E.origin) -> o.path = [ Result; Field "mod" ]) c.origins in
+      Alcotest.(check (list int)) "mod's source" [ 9 ] (List.map (fun (u : Duetto.Spec.usage) -> u.at.column) origin.usages));
+    test "empty-list provenance survives printing and construction" (fun () ->
+      let usages = elaborate "keep: xs -> xs, spec s { xs = some([Num]), ensure keep(xs) == [] }" in
+      ignore (Duetto.Usage.to_strings (List.map (fun (u : Duetto.Spec.usage) -> u.ty) usages));
+      let c = built usages 0 in
+      Alcotest.(check string) "signature" "([Num]) -> [Never]" (Duetto.Scheme.to_string c.scheme);
+      match c.empty_lists with
+      | [ origin ] ->
+          Alcotest.(check bool) "element path" true (origin.path = [ Result; Element ]);
+          Alcotest.(check bool) "source usage" true (List.hd origin.usages == List.hd usages)
+      | _ -> Alcotest.fail "expected one empty-list origin");
+    test "literal Never has no empty-list origin" (fun () ->
+      let c = built [ usage (fn (List Never)) ] 0 in
+      Alcotest.(check int) "no defaulting" 0 (List.length c.empty_lists));
+    test "a rejection retains both conflicting usages" (fun () ->
+      let usages = [ usage ~column:2 (fn (record [ "size", Num ]));
+                     usage ~column:9 (fn (record [ "size", String ])) ] in
+      match E.candidate ~usages (List.hd usages) with
+      | Ok _ -> Alcotest.fail "expected a conflict"
+      | Error e ->
+          Alcotest.(check (list int)) "contributors" [ 2; 9 ]
+            (List.map (fun (u : Duetto.Spec.usage) -> u.at.column) e.contributors));
+  ]) ]

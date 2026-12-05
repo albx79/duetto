@@ -44,9 +44,11 @@ For a longer example, with specs and implementations side by side, see
 
 The parser is complete for the syntax in the design draft. The evaluator in
 `bin/main.ml` is a toy that runs a few literal expressions, and will be
-replaced. The type checker is in progress: signature types (`lib/scheme.ml`)
-and lowering to the formal core (`lib/lower.ml`) are done; see the roadmap
-below.
+replaced. The type checker is in progress: lowering, expression inference,
+spec elaboration and candidate signature construction are implemented.
+Extraction still needs compatibility matching and signature selection,
+followed by production checking; see [`NEXT_STEPS.md`](NEXT_STEPS.md) and
+the roadmap below.
 
 ## Building and testing
 
@@ -107,6 +109,8 @@ The suites are in `test/`:
 - `test_spec.ml` checks spec elaboration against the usage column of the
   formal core's section 8.1, and every file under `examples/` must elaborate
   without errors or warnings.
+- `test_extract.ml` checks candidate signatures, label and record joins,
+  completeness, and provenance for later extraction and checking stages.
 
 `dune test` prints each suite compactly, as a row of dots, one per test case
 (`ALCOTEST_COMPACT`, set in `test/dune`). To see every test case by name,

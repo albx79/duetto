@@ -21,7 +21,8 @@ section 7.4:
 | 5a | Rigid variables and rigid rows | done |
 | 5b | Usage types: freezing, empty-list defaulting, the section 8 notation (`lib/usage.ml`) | done |
 | 5c | Spec elaboration (`lib/spec.ml`) | done |
-| 6 | Extraction | planned below |
+| 6a | Candidate signatures: paths, joins and completeness (`lib/extract.ml`) | done |
+| 6b–6c | Extraction: matching, choice and diagnostics | planned below |
 | 7 | Production checking and the pipeline | planned below |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
@@ -148,9 +149,35 @@ diagnostics.
 
 | Sub-step | Content | Tested by |
 | --- | --- | --- |
-| 6a | Paths, the joint walk, `σ(U*)` with label and row joins, the fully-constrained test | one-spec cases: A1-A4, A6, A9, A11-A13, A15; R13, R16 and R25 found as "no candidate qualifies" |
+| 6a (done) | Paths, the joint walk, `σ(U*)` with label and row joins, the fully-constrained test | one-spec cases: A1-A4, A6, A9, A11-A13, A15; R13, R16 and R25 have no constructible candidate |
 | 6b | Matching (`U ⊑ σ`) and the choice of `U*`; "no spec uses f" (R8) | A5, A7, A8, A14; R1-R3, R7, R8, R10, R11, R23, R24, R26-R28 rejected with a generic conflict message |
 | 6c | Dedicated messages | the exact reasons of section 8.2 for every extraction-stage R case |
+
+### Step 6a: implemented
+
+`Extract.candidate ~usages chosen` builds one fully constrained candidate,
+or returns a structured rejection with a path, reason and contributing
+usages. The input may contain the whole file: joins are restricted to the
+chosen usage's field and spec. `Extract.candidates` builds each candidate
+in source order; it does **not** choose a signature. Even within one spec,
+matching is still needed: A3 produces both an exact and a generic-row
+candidate, and only 6b can select the generic one.
+
+- `Extract.Path` identifies parameters (zero-based), results, list
+  elements and record fields. The joint walk carries polarity separately.
+- The chosen usage supplies ordinary structure and rigid-variable
+  relationships. Its flexible type variables cannot be filled from peers.
+  Positive record joins can introduce fields absent from that usage;
+  those fields are built recursively from their contributing usages.
+- Joined fields are checked for structural agreement. Consistent
+  substitutions over an entire usage remain part of 6b's matching.
+- A candidate carries its `Scheme.t`, joined-record paths, source usages
+  for its parts, and paths where `Never` came from empty-list defaulting.
+  Defaulting provenance is read from the frozen variable's existing
+  empty-origin link; no change to elaboration is needed.
+- Construction only reads frozen usages. `test/test_extract.ml` checks
+  signatures and rejection paths, nested joins and polarity, scope,
+  rigid identities and lacks sets, provenance, and unchanged usage graphs.
 
 ### Messages (6c)
 
@@ -169,17 +196,17 @@ more specific messages, which fall into a few kinds:
 - **Inclusion failures** (R7, R23): name the label or field and both
   specs.
 
-### Decisions to confirm before 6a
+### Decisions confirmed for 6a
 
 0. **A field passed to another field is unconstrained** (found in 5c).
    In `ensure apply(g, 1) == 1`, `apply` has no signature during
    elaboration, only a usage, so nothing relates its parameter to `g`, and
    `g`'s usage is a bare `α`. Unless another spec uses `g` directly, `g`
    has no fully constrained usage, and extraction reports it. This is what
-   sections 5 and 6 specify; the question is whether that is acceptable,
-   or whether extraction should be iterated: extract `apply` first, then
-   re-elaborate with its signature to learn about `g`. Passing a field to a
-   built-in, as in `map([1], g)`, does constrain `g`.
+   sections 5 and 6 specify, and is accepted for the core. Iteratively
+   extracting `apply` and re-elaborating to learn about `g` would change
+   the inference rules and is deferred to a separate design discussion.
+   Passing a field to a built-in, as in `map([1], g)`, does constrain `g`.
 
 1. **Paths and the joint walk**, as above, rather than joining after the
    fact. It is one traversal for joins, polarity and the
