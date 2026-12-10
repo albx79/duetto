@@ -23,7 +23,7 @@ section 7.4:
 | 5c | Spec elaboration (`lib/spec.ml`) | done |
 | 6a | Candidate signatures: paths, joins and completeness (`lib/extract.ml`) | done |
 | 6b | Extraction: matching, choice and generic diagnostics (`lib/extract.ml`) | done |
-| 6c | Dedicated extraction diagnostics | planned below |
+| 6c | Dedicated extraction diagnostics (`lib/extract.ml`, `lib/diagnostic.ml`) | done |
 | 7 | Production checking and the pipeline | planned below |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
@@ -154,7 +154,7 @@ diagnostics.
 | --- | --- | --- |
 | 6a (done) | Paths, the joint walk, `σ(U*)` with label and row joins, the fully-constrained test | one-spec cases: A1-A4, A6, A9, A11-A13, A15; R13, R16 and R25 have no constructible candidate |
 | 6b (done) | Matching (`U ⊑ σ`) and the choice of `U*`; "no spec uses f" (R8) | A5, A7, A8, A14; R1-R3, R7, R8, R10, R11, R23, R24, R26-R28 rejected with a generic conflict message |
-| 6c | Dedicated messages | the exact reasons of section 8.2 for every extraction-stage R case |
+| 6c (done) | Dedicated messages | the exact reasons of section 8.2 for every extraction-stage R case |
 
 ### Step 6a: implemented
 
@@ -212,6 +212,32 @@ candidate, and only 6b can select the generic one.
   `test/test_extract.ml` also checks signature selection, all extraction
   rejection cases, source ordering, provenance, generic joined fields and
   generic messages. R14 passes extraction and remains a step 7 re-check.
+
+### Step 6c: implemented
+
+- `Diagnostic.extraction_conflict` has one variant per kind of conflict,
+  and `Extraction_conflict` carries one of them instead of a path and a
+  list of observations. Position phrases ("the result of 'same'", "field
+  'size' of the result", "its result") are built by `Extract.Path`.
+- `Extract.explain` picks the most telling of `select`'s failures:
+  1. a contradiction inside one spec, found while building its candidate
+     (R25, and the one-spec forms of R7, R23, R24);
+  2. an unconstrained most general use, when every other candidate failed
+     only on it (R13, R16, and a result only seen as an empty list's
+     element);
+  3. otherwise the first usage a candidate does not cover.
+- It then reads the usages at the failing position to say what each spec
+  observes there: which handler excludes a label (R7, including an ensure
+  or a built-in's signature), whether specs split the labels (R26, R28) or
+  the fields (R27), whether a record is whole or observed (R23, R24, R2),
+  whether a generic spec's relationship is broken (R10), or each spec is
+  generic elsewhere (R11), or no use is generic (R1). Anything else falls
+  back to "uses `f` as T, which does not fit U" (R3).
+- An unconstrained parameter gets different advice from an unconstrained
+  result: "call it with an argument of a known type there".
+- `test/test_extract.ml` checks the exact message of every extraction-stage
+  R case, the one-spec variants, and the other handler and fallback kinds,
+  and that explaining a conflict leaves the frozen usages unchanged.
 
 ### Messages (6c)
 

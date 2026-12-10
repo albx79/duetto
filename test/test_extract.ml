@@ -85,16 +85,15 @@ let selected_signatures src =
 let accepts name src expected = test name (fun () ->
     Alcotest.(check (list (pair string string))) "signatures" expected (selected_signatures src))
 
-let rejects name src = test name (fun () ->
+(* Extraction must fail with exactly [expected], and explaining the
+   conflict must leave the frozen usages untouched. *)
+let rejects name src expected = test name (fun () ->
     let core, usages = prepare src in
     let before = Marshal.to_string usages [] in
     (match E.file core usages with
      | _ -> Alcotest.fail "expected extraction conflict"
-     | exception Duetto.Diagnostic.Error (Duetto.Diagnostic.Extraction_conflict e) ->
-         Alcotest.(check bool) "path" true (e.path <> "");
-         Alcotest.(check bool) "observations" true (e.observations <> [])
      | exception Duetto.Diagnostic.Error e ->
-         Alcotest.failf "wrong error: %s" (Duetto.Diagnostic.string_of_error e));
+         Alcotest.(check string) "message" expected (Duetto.Diagnostic.string_of_error e));
     Alcotest.(check string) "failed selection preserves usages" before (Marshal.to_string usages []))
 
 let exact_error name src expected = test name (fun () ->
@@ -355,22 +354,57 @@ let () =
         [ "f", "(Num) -> Num"; "g", "(String) -> String" ]
         (selected_signatures "f: x -> x, g: x -> x, spec s { ensure g(\"s\") == \"s\", ensure f(1) == 1 }"));
   ]); ("extraction conflicts", [
-    rejects "R1" "f: x -> x, spec s { ensure f(1) == 1, ensure f(\"a\") == \"a\" }";
-    rejects "R2" "greet: p -> 0, spec s { ensure greet({ name: \"Ada\" }) == \"Hi\", ensure greet({ name: \"Ada\", age: 3 }) == \"Hi\" }";
-    rejects "R3" "rev: xs -> xs, spec P { xs = some([?A]), ensure rev(xs) == xs }, spec Q { ensure rev(1) == 1 }";
-    rejects "R7" "f: x -> 0, spec P { ensure f(1) == 'foo }, spec Q { ensure case f(2) { 'a -> 1, 'b -> 2 } == 1 }";
-    rejects "R10" "pick: (x, y) -> x, spec P { x = some(?A), ensure pick(x, x) == x }, spec Q { ensure pick(1, \"a\") == 1 }";
-    rejects "R11" "const_: (x, y) -> x, spec P { x = some(?A), ensure const_(x, 1) == x }, spec Q { y = some(?B), ensure const_(1, y) == 1 }";
-    rejects "R13" "f: x -> x, spec s { x = some(?A), y = f(x) }";
-    rejects "R16" "reverse: xs -> xs, spec s { xs = some([Num]), ensure length(reverse(xs)) == length(xs) }";
-    rejects "R23" "load_settings: p -> 0, spec P { ensure load_settings(\"p\").color == \"red\" }, spec Q { ensure load_settings(\"q\") == { theme: \"light\", size: 12 } }";
-    rejects "R24" "f: x -> 0, spec P { ensure f(1) == { ok: 1 } }, spec Q { ensure f(0) == { err: \"zero\" } }";
-    rejects "R25" "load_settings: p -> 0, spec s { ensure load_settings(\"p\").size == 1, ensure load_settings(\"q\").size == \"big\" }";
-    rejects "R26" "f: x -> 0, spec P { ensure f('true) == 1 }, spec Q { ensure f('false) == 0 }";
-    rejects "R27" "intdivmod: (a, b) -> 0, spec P { ensure intdivmod(7, 2).div == 3 }, spec Q { ensure intdivmod(7, 2).mod == 1 }";
-    rejects "R28" "same: (a, b) -> a == b, spec P { ensure same(1, 1) == 'true }, spec Q { ensure same(1, 2) == 'false }";
-    rejects "generic joined fields preserve relationships"
-      "wrap: x -> 0, spec s { x = some(?A), ensure wrap(x).value == x, ensure wrap(1).value == \"wrong\" }";
+    (* Every extraction-stage case of the formal core's section 8.2, with
+       the kind of message it asks for. *)
+    rejects "R1: concrete uses that differ" "f: x -> x, spec s { ensure f(1) == 1, ensure f(\"a\") == \"a\" }"
+      "The uses of parameter 1 of 'f' have different types: Num in spec 's' (:1:28) and String in spec 's' (:1:46), and none is generic; did you mean some(?A)?";
+    rejects "R2: exact records for one parameter" "greet: p -> 0, spec s { ensure greet({ name: \"Ada\" }) == \"Hi\", ensure greet({ name: \"Ada\", age: 3 }) == \"Hi\" }"
+      "Spec 's' (:1:32) passes { name: String } and spec 's' (:1:71) passes { name: String, age: Num } to parameter 1 of 'greet'; records are exact, so neither fits the other";
+    rejects "R3: a use the generic one does not cover" "rev: xs -> xs, spec P { xs = some([?A]), ensure rev(xs) == xs }, spec Q { ensure rev(1) == 1 }"
+      "Spec 'Q' (:1:82) uses 'rev' as (Num) -> Num, which does not fit ([?X]) -> [X] from spec 'P' (:1:49)";
+    rejects "R7: a case that does not handle an observed label" "f: x -> 0, spec P { ensure f(1) == 'foo }, spec Q { ensure case f(2) { 'a -> 1, 'b -> 2 } == 1 }"
+      "The case in spec 'Q' (:1:60) does not handle 'foo, which spec 'P' (:1:28) observes at the result of 'f'";
+    rejects "R10: a broken relationship" "pick: (x, y) -> x, spec P { x = some(?A), ensure pick(x, x) == x }, spec Q { ensure pick(1, \"a\") == 1 }"
+      "Spec 'P' (:1:50) states that parameter 1 and parameter 2 of 'pick' have the same type, but spec 'Q' (:1:85) uses Num and String there";
+    rejects "R11: generic in different parameters" "const_: (x, y) -> x, spec P { x = some(?A), ensure const_(x, 1) == x }, spec Q { y = some(?B), ensure const_(1, y) == 1 }"
+      "Spec 'P' is generic in parameter 1 of 'const_' and spec 'Q' is generic in parameter 2 of 'const_'; neither use is more general than the other, so one spec must be generic in both";
+    rejects "R13: an unconstrained result" "f: x -> x, spec s { x = some(?A), y = f(x) }"
+      "The most general use of 'f', in spec 's' (:1:39), does not constrain its result; add an ensure that does";
+    rejects "R16: unconstrained elements" "reverse: xs -> xs, spec s { xs = some([Num]), ensure length(reverse(xs)) == length(xs) }"
+      "The most general use of 'reverse', in spec 's' (:1:61), does not constrain the elements of its result; add an ensure that does";
+    rejects "R23: a field the complete result lacks" "load_settings: p -> 0, spec P { ensure load_settings(\"p\").color == \"red\" }, spec Q { ensure load_settings(\"q\") == { theme: \"light\", size: 12 } }"
+      "Spec 'P' (:1:40) observes the field 'color' of the result of 'load_settings', but spec 'Q' (:1:93) observes the whole record, which has no 'color'";
+    rejects "R24: two different whole results" "f: x -> 0, spec P { ensure f(1) == { ok: 1 } }, spec Q { ensure f(0) == { err: \"zero\" } }"
+      "Specs observe different whole records at the result of 'f': { ok: Num } in spec 'P' (:1:28) and { err: String } in spec 'Q' (:1:65); a record has one set of fields";
+    rejects "R25: one spec, two types for a field" "load_settings: p -> 0, spec s { ensure load_settings(\"p\").size == 1, ensure load_settings(\"q\").size == \"big\" }"
+      "Spec 's' observes field 'size' of the result of 'load_settings' with different types: Num at :1:40 and String at :1:77";
+    rejects "R26: labels passed by different specs" "f: x -> 0, spec P { ensure f('true) == 1 }, spec Q { ensure f('false) == 0 }"
+      "Spec 'P' passes 'true and spec 'Q' passes 'false to parameter 1 of 'f'; one spec must pass both, or use some('true | 'false)";
+    rejects "R27: fields observed by different specs" "intdivmod: (a, b) -> 0, spec P { ensure intdivmod(7, 2).div == 3 }, spec Q { ensure intdivmod(7, 2).mod == 1 }"
+      "Spec 'P' observes the field 'div' and spec 'Q' observes the field 'mod' of the result of 'intdivmod'; one spec must observe both";
+    rejects "R28: labels observed by different specs" "same: (a, b) -> a == b, spec P { ensure same(1, 1) == 'true }, spec Q { ensure same(1, 2) == 'false }"
+      "Spec 'P' observes 'true and spec 'Q' observes 'false at the result of 'same'; one spec must observe both";
+
+    (* The same kinds of conflict inside one spec, and other shapes. *)
+    rejects "a case in the same spec" "f: () -> 0, spec s { ensure f() == 'foo, ensure case f() { 'a -> 1, 'b -> 2 } == 1 }"
+      "The case in spec 's' (:1:49) does not handle 'foo, which spec 's' (:1:29) observes at the result of 'f'";
+    rejects "a complete result in the same spec" "f: () -> 0, spec s { ensure f().color == \"red\", ensure f() == { size: 12 } }"
+      "Spec 's' (:1:29) observes the field 'color' of the result of 'f', but spec 's' (:1:56) observes the whole record, which has no 'color'";
+    rejects "different whole results in the same spec" "f: () -> 0, spec s { ensure f() == { ok: 1 }, ensure f() == { err: \"e\" } }"
+      "Specs observe different whole records at the result of 'f': { ok: Num } in spec 's' (:1:29) and { err: String } in spec 's' (:1:54); a record has one set of fields";
+    rejects "a result that is only ever an empty list's element" "f: () -> 0, spec s { ensure [f()] == [] }"
+      "The most general use of 'f', in spec 's' (:1:30), does not constrain its result; add an ensure that does";
+    rejects "an unconstrained parameter" "apply: (f, x) -> f(x), g: x -> x, spec s { ensure apply(g, 1) == 1 }"
+      "The most general use of 'apply', in spec 's' (:1:51), does not constrain its parameter 1; call it with an argument of a known type there";
+    rejects "a relationship inside a joined field"
+      "wrap: x -> 0, spec s { x = some(?A), ensure wrap(x).value == x, ensure wrap(1).value == \"wrong\" }"
+      "Spec 's' (:1:45) states that parameter 1 and field 'value' of the result of 'wrap' have the same type, but spec 's' (:1:72) uses Num and String there";
+    rejects "an ensure that does not accept an observed label" "f: x -> 0, spec P { ensure f(1) }, spec Q { ensure f(2) == 'maybe }"
+      "The ensure in spec 'P' (:1:21) does not accept 'maybe, which spec 'Q' (:1:52) observes at the result of 'f'";
+    rejects "a built-in that does not accept an observed label" "f: x -> 0, spec P { ensure filter([1], f) == [1] }, spec Q { ensure f(2) == 'maybe }"
+      "'filter', used in spec 'P' (:1:28), does not accept 'maybe, which spec 'Q' (:1:69) observes at the result of 'f'";
+    rejects "any other incompatibility" "f: x -> 0, spec P { ensure f(1) == 1 }, spec Q { ensure f(1, 2) == 1 }"
+      "Spec 'Q' (:1:57) uses 'f' as (Num, Num) -> Num, which does not fit (Num) -> Num from spec 'P' (:1:28)";
     test "a candidate must match its own usage after joining" (fun () ->
       let r = fresh_row ~level:1 ~lacks:(Names.of_list [ "a"; "b" ]) in
       let first = usage (fn (record [
@@ -396,7 +430,7 @@ let () =
     exact_error "unused fields are checked before candidate conflicts"
       "f: x -> x, helper: x -> x, spec s { ensure f(1) == 1, ensure f(\"s\") == \"s\" }"
       "No spec uses 'helper', declared at :1:12";
-    exact_error "generic conflict names both observations"
+    exact_error "a conflict names both specs and positions"
       "f: x -> x,\nspec P { ensure f(1) == 1 },\nspec Q { ensure f(\"s\") == \"s\" }"
-      "No usage of 'f', declared at :1:1, supplies a signature compatible with every usage: parameter 1 (spec 'P' at :2:17; spec 'Q' at :3:17)";
+      "The uses of parameter 1 of 'f' have different types: Num in spec 'P' (:2:17) and String in spec 'Q' (:3:17), and none is generic; did you mean some(?A)?";
   ]) ]

@@ -579,6 +579,8 @@ Notes:
 
 ### 8.2 Rejected
 
+Quoted messages give the substance of each diagnostic: which rule is violated, which specs and positions are involved, and what would fix it. They are not the checker's exact wording, which may phrase the same content differently.
+
 | # | Situation | Stage | Reason |
 | --- | --- | --- | --- |
 | R1 | `ensure f(1) == 1`, `ensure f("a") == "a"` | Extraction | No usage is most general: "did you mean `some(?A)`?" |

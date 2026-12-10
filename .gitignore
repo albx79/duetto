@@ -36,3 +36,4 @@ _build/
 _opam/
 editors/zed/grammars
 env
+scratch/

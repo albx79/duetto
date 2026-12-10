@@ -19,6 +19,44 @@ module Path = struct
         | Result -> "the result"
         | Element -> "the list element"
         | Field f -> "field '" ^ f ^ "'") steps)
+
+  (* Phrases for messages, outermost step last: [Result; Element] is
+     "the elements of the result". *)
+  let step_phrase = function
+    | Parameter i -> "parameter " ^ string_of_int (i + 1)
+    | Result -> "the result"
+    | Element -> "the elements"
+    | Field f -> "field '" ^ f ^ "'"
+
+  let wrap inner path = List.fold_left (fun acc step -> step_phrase step ^ " of " ^ acc) inner path
+
+  (* "parameter 1", "field 'size' of the result" *)
+  let relative = function
+    | [] -> "the whole type"
+    | root :: rest -> wrap (step_phrase root) rest
+
+  (* "the result of 'f'", or "'f'" for the whole type. *)
+  let of_field name = function
+    | [] -> "'" ^ name ^ "'"
+    | path -> relative path ^ " of '" ^ name ^ "'"
+
+  (* "its result", "the elements of its result" *)
+  let its = function
+    | [] -> "its type"
+    | root :: rest ->
+        let root =
+          match root with
+          | Parameter i -> "its parameter " ^ string_of_int (i + 1)
+          | Result -> "its result"
+          | Element -> "its elements"
+          | Field f -> "its field '" ^ f ^ "'"
+        in
+        wrap root rest
+
+  (* Parameters flip the polarity (formal core, section 3.2). *)
+  let negative path = List.length (List.filter (function Parameter _ -> true | _ -> false) path) mod 2 = 1
+
+  let parent path = List.rev (List.tl (List.rev path))
 end
 
 type origin = { path : Path.t; usages : Spec.usage list }
@@ -536,21 +574,321 @@ let select (field : Core.var) usages =
   in
   match usages with [] -> Error (Unused field) | _ -> choose [] usages
 
-let diagnostic = function
+(* ---- Explaining conflicts (step 6c) ----
+
+   A failed selection keeps, for each candidate in source order, why it
+   could not be built or which usage it does not cover. The explanation
+   picks the most telling of these, then looks at the usages themselves at
+   the failing position, to say what each spec observes there (formal core,
+   section 8.2). Everything here only reads frozen usages. *)
+
+let spec_use (u : Spec.usage) = { Diagnostic.spec = u.spec_title; at = u.at }
+
+(* A frozen usage's subterm at [path], if it has one there. *)
+let rec subterm path t =
+  match path, view t with
+  | [], t -> Some t
+  | Path.Parameter i :: rest, Function (params, _) ->
+      Option.bind (List.nth_opt params i) (subterm rest)
+  | Path.Result :: rest, Function (_, result) -> subterm rest result
+  | Path.Element :: rest, List t -> subterm rest t
+  | Path.Field f :: rest, Record (fields, row) ->
+      Option.bind (List.assoc_opt f (fst (record_fields fields row))) (subterm rest)
+  | _ -> None
+
+let rec scheme_subterm path t =
+  match path, t with
+  | [], t -> Some t
+  | Path.Parameter i :: rest, Scheme.Function (params, _) ->
+      Option.bind (List.nth_opt params i) (scheme_subterm rest)
+  | Path.Result :: rest, Scheme.Function (_, result) -> scheme_subterm rest result
+  | Path.Element :: rest, Scheme.List t -> scheme_subterm rest t
+  | Path.Field f :: rest, Scheme.Record (fields, _) ->
+      Option.bind (List.assoc_opt f fields) (scheme_subterm rest)
+  | _ -> None
+
+(* The first position of a generalization variable, in printing order. *)
+let rec first_variable path = function
+  | Scheme.Var _ -> Some path
+  | Scheme.Num | Scheme.String | Scheme.Never | Scheme.Labels _ -> None
+  | Scheme.List t -> first_variable (Path.child path Path.Element) t
+  | Scheme.Record (fields, _) ->
+      List.find_map (fun (f, t) -> first_variable (Path.child path (Path.Field f)) t) fields
+  | Scheme.Function (params, result) ->
+      let params = List.mapi (fun i t -> first_variable (Path.child path (Path.Parameter i)) t) params in
+      (match List.find_map Fun.id params with
+       | Some p -> Some p
+       | None -> first_variable (Path.child path Path.Result) result)
+
+let at_path path (u : Spec.usage) = subterm path u.ty
+let type_at path u = Option.map Ty.to_string (at_path path u)
+
+(* The label set and record of a usage at [path]. *)
+let labels_at path u =
+  match Option.map view (at_path path u) with
+  | Some (Labels l) -> Some (label_repr l)
+  | _ -> None
+
+let record_at path u =
+  match Option.map view (at_path path u) with
+  | Some (Record (fields, row)) -> Some (record_fields fields row)
+  | _ -> None
+
+(* The usages of [field] in [u]'s spec. *)
+let peers usages (u : Spec.usage) =
+  List.filter (fun (p : Spec.usage) -> p.field.id = u.field.id && p.spec = u.spec) usages
+
+(* Groups the usages by spec, in source order, keeping a spec only if
+   [observe] says something about it. *)
+let by_spec usages observe =
+  let specs =
+    List.fold_left (fun acc (u : Spec.usage) -> if List.mem u.spec acc then acc else acc @ [ u.spec ]) [] usages
+  in
+  List.filter_map
+    (fun spec ->
+      let mine = List.filter (fun (u : Spec.usage) -> u.spec = spec) usages in
+      match List.fold_left (fun acc u -> union acc (observe u)) [] mine with
+      | [] -> None
+      | observed -> Some ((List.hd mine).spec_title, observed))
+    specs
+
+(* A handler among [candidates] that excludes [label], with the usage it
+   restricts. *)
+let excluding path label candidates =
+  List.find_map
+    (fun u ->
+      Option.bind (labels_at path u) (fun l ->
+          List.find_map
+            (fun (set, (h : handler)) -> if List.mem label set then None else Some (u, h))
+            l.upper))
+    candidates
+
+(* A label that one handler excludes: who excludes it, and who observes or
+   handles it. [labels] are the labels to try, [handlers] the usages whose
+   handlers may exclude them, [observers] those that may observe them. *)
+let unhandled ~name path ~labels ~handlers ~observers =
+  List.find_map
+    (fun label ->
+      Option.map
+        (fun ((holder : Spec.usage), (h : handler)) ->
+          let observes u = Option.fold ~none:false ~some:(fun l -> List.mem label (lower_bound l)) (labels_at path u) in
+          let observer, observed =
+            match List.find_opt observes observers with
+            | Some u -> (u, true)
+            | None -> (List.hd observers, false)
+          in
+          Diagnostic.Unhandled_observation
+            { label; handler = { spec = holder.spec_title; at = h.at }; handler_kind = h.kind;
+              observer = spec_use observer; observed; where = Path.of_field name path })
+        (excluding path label handlers))
+    labels
+
+(* What two records at [path] say: for an exact one, its whole field set;
+   for an open one, the fields it observes. *)
+let is_exact path u = match record_at path u with Some (_, Closed) -> true | _ -> false
+let field_names path u = match record_at path u with Some (fields, _) -> List.map fst fields | None -> []
+
+(* A contradiction inside one spec, found while building its candidate. *)
+let explain_rejection ~name (r : rejection) =
+  let where = Path.of_field name r.path in
+  let contributors = if r.contributors = [] then [ r.usage ] else r.contributors in
+  match r.reason with
+  | Field_types ->
+      Some
+        (Diagnostic.Join_types
+           { spec = r.usage.spec_title; where;
+             types =
+               List.filter_map
+                 (fun (u : Spec.usage) -> Option.map (fun t -> (t, u.at)) (type_at r.path u))
+                 contributors })
+  | Record_fields ->
+      let exact, opened = List.partition (is_exact r.path) contributors in
+      (match exact with
+       | e1 :: rest ->
+           (match List.find_opt (fun e -> field_names r.path e <> field_names r.path e1) rest with
+            | Some e2 ->
+                Some
+                  (Diagnostic.Different_results
+                     { where;
+                       results =
+                         List.map (fun u -> (Option.get (type_at r.path u), spec_use u)) [ e1; e2 ] })
+            | None ->
+                List.find_map
+                  (fun o ->
+                    List.find_map
+                      (fun f ->
+                        if List.mem f (field_names r.path e1) then None
+                        else
+                          Some
+                            (Diagnostic.Incomplete_result
+                               { observer = spec_use o; field = f; complete = spec_use e1; where }))
+                      (field_names r.path o))
+                  opened)
+       | [] -> None)
+  | Label_bounds labels ->
+      unhandled ~name r.path ~labels ~handlers:contributors ~observers:contributors
+  | Unconstrained_type | Unconstrained_row | Empty_labels | Defaulted_result -> None
+
+(* The first usage that a candidate does not cover. *)
+let explain_mismatch ~name ~usages ~mismatches (m : mismatch) =
+  let c = m.candidate and u = m.usage in
+  let where path = Path.of_field name path in
+  let fallback () =
+    Diagnostic.Not_an_instance
+      { use = spec_use u; use_type = Ty.to_string u.ty; general = spec_use c.usage;
+        general_type = Scheme.to_string c.scheme }
+  in
+  match m.reason with
+  | Labels_outside _ ->
+      let path = m.path in
+      let candidate_labels =
+        match scheme_subterm path c.scheme.body with Some (Scheme.Labels ls) -> ls | _ -> []
+      in
+      let used_labels = Option.fold ~none:[] ~some:lower_bound (labels_at path u) in
+      let mine = peers usages c.usage in
+      (* A handler in the usage that excludes a label of the candidate's
+         spec, or the other way round (R7). *)
+      (match unhandled ~name path ~labels:candidate_labels ~handlers:[ u ] ~observers:mine with
+       | Some e -> e
+       | None ->
+           (match unhandled ~name path ~labels:used_labels ~handlers:mine ~observers:[ u ] with
+            | Some e -> e
+            | None ->
+                (* Otherwise, each spec observes only some of the labels
+                   (R26, R28). *)
+                let field_usages = List.filter (fun (p : Spec.usage) -> p.field.id = u.field.id) usages in
+                let observed p =
+                  match labels_at path p with
+                  | Some l when Path.negative path -> lower_bound l
+                  | Some l -> union (lower_bound l) (Option.value ~default:[] (upper_bound l))
+                  | None -> []
+                in
+                Diagnostic.Split_labels
+                  { where = where path; passed = Path.negative path; sides = by_spec field_usages observed }))
+  | Missing_field f | Extra_field f ->
+      let record = Path.parent m.path in
+      if Path.negative record then
+        (* Two exact records for one parameter (R2). *)
+        Diagnostic.Incompatible_records
+          { where = where record;
+            records =
+              List.filter_map
+                (fun (p : Spec.usage) -> Option.map (fun t -> (t, spec_use p)) (type_at record p))
+                [ c.usage; u ] }
+      else begin
+        (* The candidate's record is complete if a usage of its spec
+           observes it whole; otherwise it joins what they observe. *)
+        let mine = peers usages c.usage in
+        let complete = List.find_opt (is_exact record) mine in
+        let with_field p = List.find_opt (fun q -> List.mem f (field_names record q)) p in
+        match complete, is_exact record u with
+        | Some whole, true ->
+            Diagnostic.Different_results
+              { where = where record;
+                results =
+                  List.filter_map
+                    (fun (p : Spec.usage) -> Option.map (fun t -> (t, spec_use p)) (type_at record p))
+                    [ whole; u ] }
+        | None, true ->
+            (match with_field mine with
+             | Some observer ->
+                 Diagnostic.Incomplete_result
+                   { observer = spec_use observer; field = f; complete = spec_use u; where = where record }
+             | None -> fallback ())
+        | Some whole, false ->
+            Diagnostic.Incomplete_result
+              { observer = spec_use u; field = f; complete = spec_use whole; where = where record }
+        | None, false ->
+            (* Each spec observes only some of the fields (R27). *)
+            let field_usages = List.filter (fun (p : Spec.usage) -> p.field.id = u.field.id) usages in
+            Diagnostic.Split_fields { where = where record; sides = by_spec field_usages (field_names record) }
+      end
+  | Type_clash ->
+      let generic (m : mismatch) = first_variable [] m.candidate.scheme.body <> None in
+      let rigid_in_usage (m : mismatch) =
+        match Option.map view (at_path m.path m.usage) with Some (Rigid _) -> true | _ -> false
+      in
+      let same_variable p q =
+        match scheme_subterm p c.scheme.body, scheme_subterm q c.scheme.body with
+        | Some (Scheme.Var x), Some (Scheme.Var y) -> x = y
+        | _ -> false
+      in
+      (match m.previous with
+       (* A generic candidate relates two positions, and the usage breaks
+          the relationship (R10). *)
+       | Some earlier when same_variable earlier m.path ->
+           (match type_at earlier u, type_at m.path u with
+            | Some t1, Some t2 ->
+                Diagnostic.Broken_relationship
+                  { stated = spec_use c.usage; first = Path.relative earlier; second = Path.relative m.path;
+                    user = spec_use u; types = (t1, t2) }
+            | _ -> fallback ())
+       | _ ->
+           if List.for_all (fun m -> generic m && rigid_in_usage m) mismatches && List.length mismatches > 1
+           then
+             (* Each candidate is generic where it is, and concrete where
+                another is generic (R11). *)
+             Diagnostic.Partially_generic
+               { sides =
+                   List.map
+                     (fun (m : mismatch) ->
+                       ( m.candidate.usage.spec_title,
+                         where (Option.get (first_variable [] m.candidate.scheme.body)) ))
+                     mismatches }
+           else if not (List.exists generic mismatches) then
+             (* Only concrete uses, which differ (R1). *)
+             let field_usages = List.filter (fun (p : Spec.usage) -> p.field.id = u.field.id) usages in
+             let uses =
+               List.fold_left
+                 (fun acc p ->
+                   match type_at m.path p with
+                   | Some t when not (List.mem_assoc t acc) -> acc @ [ (t, spec_use p) ]
+                   | _ -> acc)
+                 [] field_usages
+             in
+             Diagnostic.Concrete_uses { where = where m.path; uses }
+           else fallback ())
+  | Arity _ | Row_lacks _ | Fixed_row | Infinite_type -> fallback ()
+
+(* Picks the most telling failure (formal core, section 8.2):
+   1. a contradiction inside one spec, which no other spec can fix;
+   2. an unconstrained most general use, when the other candidates failed
+      only on it (R13, R16);
+   3. the first usage that a candidate does not cover. *)
+let explain (field : Core.var) usages failures =
+  let name = field.name in
+  let usages = List.filter (fun (u : Spec.usage) -> u.field.id = field.id) usages in
+  let rejections = List.filter_map (function Construction r -> Some r | Incompatible _ -> None) failures in
+  let mismatches = List.filter_map (function Incompatible m -> Some m | Construction _ -> None) failures in
+  match List.find_map (explain_rejection ~name) rejections with
+  | Some conflict -> conflict
+  | None ->
+      let unconstrained (r : rejection) =
+        match r.reason with
+        | Unconstrained_type | Unconstrained_row | Empty_labels | Defaulted_result -> true
+        | _ -> false
+      in
+      let open_uses = List.filter unconstrained rejections in
+      let only_on_them (m : mismatch) = List.exists (fun (r : rejection) -> r.usage == m.usage) open_uses in
+      let unconstrained_at (r : rejection) =
+        Diagnostic.Unconstrained
+          { use = spec_use r.usage; where = Path.its r.path; parameter = Path.negative r.path }
+      in
+      (match open_uses, mismatches with
+       | r :: _, _ when List.for_all only_on_them mismatches -> unconstrained_at r
+       | _, m :: _ -> explain_mismatch ~name ~usages ~mismatches m
+       | r :: _, [] -> unconstrained_at r
+       | [], [] -> invalid_arg "Extract.explain: no failures")
+
+let diagnostic usages = function
   | Unused field -> Diagnostic.Unused_field { name = field.name; position = field.loc.start_pos }
   | No_candidate (field, failures) ->
-      let path, observations = match List.hd failures with
-        | Construction e -> e.path, (if e.contributors = [] then [ e.usage ] else e.contributors)
-        | Incompatible e -> e.path, [ e.candidate.usage; e.usage ]
-      in
-      Diagnostic.Extraction_conflict {
-        name = field.name; position = field.loc.start_pos; path = Path.to_string path;
-        observations = List.map (fun (u : Spec.usage) -> u.spec_title, u.at) observations;
-      }
+      Diagnostic.Extraction_conflict
+        { name = field.name; position = field.loc.start_pos; conflict = explain field usages failures }
 
 let field field usages = match select field usages with
   | Ok c -> c
-  | Error conflict -> raise (Diagnostic.Error (diagnostic conflict))
+  | Error conflict -> raise (Diagnostic.Error (diagnostic usages conflict))
 
 (* Extraction only: the caller elaborates specs and retains their warnings.
    Preflight all public fields before selection, as required by 7.4. *)
@@ -558,5 +896,5 @@ let file (core : Core.file) usages =
   let fields = List.filter_map (fun (b : Core.binding) -> if b.is_field then Some b.var else None) core.bindings in
   List.iter (fun (f : Core.var) ->
       if not (List.exists (fun (u : Spec.usage) -> u.field.id = f.id) usages) then
-        raise (Diagnostic.Error (diagnostic (Unused f)))) fields;
+        raise (Diagnostic.Error (diagnostic usages (Unused f)))) fields;
   List.map (fun f -> field f usages) fields
