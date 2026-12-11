@@ -26,7 +26,7 @@ section 7.4:
 | 6c | Dedicated extraction diagnostics (`lib/extract.ml`, `lib/diagnostic.ml`) | done |
 | 7a | `[Check]`: skolemizing copy, checking each field (`lib/path.ml`, `lib/infer.ml`) | done |
 | 7b | Checking messages: paths in unification failures, result handlers, label sources | done |
-| 7c | Re-typing specs against signatures (`lib/spec.ml`) | planned below |
+| 7c | Re-typing specs against signatures (`lib/spec.ml`) | done |
 | 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | planned below |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
@@ -418,6 +418,22 @@ file.
   non-exhaustive case on a parameter with exact messages that name the
   specs; `test/test_unify.ml` checks failure paths. The invoice example
   still checks in full.
+
+### Step 7c: implemented
+
+- `Spec.elaborate ?signatures` and `Spec.file ?signatures` re-type specs
+  in `Γsig`: the environment's field mode is `Signatures`, so each use of
+  a field instantiates its signature (fresh⁺), and no usages are
+  recorded. Everything else, rigid variables from `some` included, is as
+  in elaboration.
+- The warnings of the re-typed specs are the ones to report (decision 4).
+  In practice they equal the first elaboration's: a spec's case on a
+  field's result only handles labels that extraction has joined into the
+  signature, so re-typing adds no unreachable branch there.
+- `test/test_check.ml` re-types the specs of every case between
+  extraction and checking, as the pipeline will; R14 is rejected at the
+  inner call, and two tests check that re-typing records no usages and
+  finds the specs' warnings. The invoice example re-types cleanly.
 
 ### Decisions confirmed for 7a
 

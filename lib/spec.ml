@@ -41,8 +41,14 @@ let row_lacks (spec : Core.spec) =
   fun r -> Option.value ~default:Names.empty (Hashtbl.find_opt lacks r)
 
 (* The usages of one spec, the [index]-th of its file, and the warnings
-   found in it. *)
-let elaborate ~index (spec : Core.spec) =
+   found in it.
+
+   With [signatures], the spec is re-typed instead (formal core, section
+   7.4, step 4): each use of a field instantiates its signature, so a spec
+   whose uses are each compatible with the signatures, but which is
+   ill-typed as a whole, is caught here (case R14). It then has no
+   usages. *)
+let elaborate ?signatures ~index (spec : Core.spec) =
   (* [Some]: each ?A is one rigid variable for the whole spec, and each row
      variable, named or not, a rigid row with its lacks set. *)
   let lacks = row_lacks spec in
@@ -63,7 +69,12 @@ let elaborate ~index (spec : Core.spec) =
         fresh_rigid_row ?name:(List.assoc_opt r spec.row_var_names) ~lacks:(lacks r) ~scope ())
   in
   let uses = ref [] in
-  let env = { (Infer.empty_env ()) with level = 1; fields = Infer.Usages uses } in
+  let fields =
+    match signatures with
+    | Some signatures -> Infer.Signatures signatures
+    | None -> Infer.Usages uses
+  in
+  let env = { (Infer.empty_env ()) with level = 1; fields } in
   (* [Let]: spec locals are never generalized, so every local is bound up
      front, and the entries are typed in source order. *)
   let vars =
@@ -103,7 +114,8 @@ let elaborate ~index (spec : Core.spec) =
   (usages, Infer.unreachable_branches (List.rev !(env.cases)))
 
 (* The usages of every spec of a file, in source order, and the warnings
-   found in them. *)
-let file (f : Core.file) =
-  let results = List.mapi (fun index spec -> elaborate ~index spec) f.specs in
+   found in them; or, with [signatures], no usages, and the warnings found
+   when the specs are re-typed. *)
+let file ?signatures (f : Core.file) =
+  let results = List.mapi (fun index spec -> elaborate ?signatures ~index spec) f.specs in
   (List.concat_map fst results, List.concat_map snd results)

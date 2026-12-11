@@ -15,6 +15,9 @@ let check_source src =
       Hashtbl.replace signatures c.usage.field.id c.scheme;
       Hashtbl.replace provenance c.usage.field.id (Duetto.Extract.provenance c))
     candidates;
+  (* Specs are re-typed against the signatures before fields are checked
+     (formal core, section 7.4). *)
+  ignore (Duetto.Spec.file ~signatures core);
   ignore
     (Duetto.Infer.check ~signatures
        ~provenance:(fun id ->
@@ -145,5 +148,37 @@ let () =
           rejects "a case on a parameter misses a label the specs pass"
             "f: x -> case x { 'a -> 1 }, spec s { ensure f('a) == 1, ensure f('b) == 2 }"
             "The case at :1:9 does not handle 'b, which spec 's' (:1:64) passes to parameter 1 of 'f'";
+        ] );
+      ( "re-typing specs",
+        [
+          (* Each use is compatible with the signatures, but spec R passes
+             f's String to g's Num (formal core, case R14). *)
+          rejects "R14: a spec that is ill-typed as a whole"
+            "f: x -> \"one\", g: x -> 4, spec P { ensure f(1) == \"one\" }, spec Q { ensure g(2) == 4 }, spec R { ensure g(f(1)) == 4 }"
+            "The expression at :1:107 has type String, but Num is expected";
+          test "re-typing records no usages" (fun () ->
+            let core =
+              fst (Duetto.Lower.file (Duetto.Parse.parse (Lexing.from_string "f: x -> x, spec s { ensure f(1) == 1 }")))
+            in
+            let signatures = Hashtbl.create 8 in
+            List.iter
+              (fun (c : Duetto.Extract.candidate) -> Hashtbl.replace signatures c.usage.field.id c.scheme)
+              (Duetto.Extract.file core (fst (Duetto.Spec.file core)));
+            Alcotest.(check int) "usages" 0 (List.length (fst (Duetto.Spec.file ~signatures core))));
+          test "re-typing finds the specs' warnings" (fun () ->
+            let core =
+              fst
+                (Duetto.Lower.file
+                   (Duetto.Parse.parse
+                      (Lexing.from_string
+                         "f: x -> case x { 'a -> 1 }, spec s { x = 'a, y = case x { 'a -> 1, 'b -> 2 }, ensure f(x) == 1 }")))
+            in
+            let signatures = Hashtbl.create 8 in
+            List.iter
+              (fun (c : Duetto.Extract.candidate) -> Hashtbl.replace signatures c.usage.field.id c.scheme)
+              (Duetto.Extract.file core (fst (Duetto.Spec.file core)));
+            Alcotest.(check (list string)) "warnings"
+              [ "The case at :1:50 has a branch for 'b, which never reaches it" ]
+              (List.map Duetto.Diagnostic.string_of_warning (snd (Duetto.Spec.file ~signatures core))));
         ] );
     ]
