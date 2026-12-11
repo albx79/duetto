@@ -1,4 +1,4 @@
-# Next steps: the type checker
+# Next steps: the type checker, then execution
 
 The type checker follows the pipeline of [`doc/FormalCore.md`](doc/FormalCore.md),
 section 7.4:
@@ -8,7 +8,8 @@ section 7.4:
 3. Extract a signature for every field (step 6).
 4. Re-type every spec against the signatures (step 7).
 5. Infer locals and check fields against their signatures (step 7).
-6. Run specs: outside the type checker.
+6. Run specs (steps 8 to 10): check the initialization order, evaluate the
+   file, and run every spec on generated values.
 
 ## Status
 
@@ -28,6 +29,9 @@ section 7.4:
 | 7b | Checking messages: paths in unification failures, result handlers, label sources | done |
 | 7c | Re-typing specs against signatures (`lib/spec.ml`) | done |
 | 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | done |
+| 8 | The initialization-order check (`lib/init_order.ml`) | planned below |
+| 9 | The evaluator, with function identity (`lib/eval.ml`) | planned below |
+| 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | planned below |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
 
@@ -474,4 +478,152 @@ file.
    the evaluator, is untouched.
 6. **The first error stops the pipeline**, as in every earlier stage.
    Collecting several errors per file is a separate project.
+
+---
+
+## Execution: overall design
+
+Programs run in an **interpreter over the core form**, after type checking.
+Compiling is deferred: the hard part of running Duetto is not speed but the
+semantics the runtime must keep, and a compiler would need a runtime
+library for all of it anyway:
+
+- **function identity** (design draft, section 5.1): closures compare by
+  lambda site and captures, which plain host closures do not preserve;
+- **types at run time**: `some(T)` generates values from `T`, which the
+  core form keeps;
+- **determinism and replay** (sections 2 and 7.2), and later shrinking,
+  discards, doubles and recipes, all of which will change as the design
+  settles.
+
+The workload is small: a few hundred generated cases per spec. If the
+recipe catalogue makes it large (section 13.1), the next step is compiling
+the core form to OCaml closures. The core form is also the natural input
+for any real backend later.
+
+The toy evaluator in `bin/main.ml` runs on the surface syntax tree, untyped
+and without name resolution, so it is not extended. Its ideas carry over:
+`Num`, structural equality, reporting `ensure`, summoning values for
+`some`. Only checked programs run, so features outside the formal core
+(doubles, `do`, non-label patterns, struct unions) run once the checker
+supports them.
+
+---
+
+## Step 8: the initialization-order check (design draft, section 3.5)
+
+**The rule:** for each computed binding `b`, collect the lambda bindings
+reachable from its initializer, transitively. Every computed binding those
+lambdas mention must be initialized before `b` is evaluated. The formal
+core assumes this rule holds (its section 4.2), and function equality
+needs it to terminate (design draft, section 5.1).
+
+### Design
+
+- **Nesting.** In `x = { y = f(1), << y }, f = n -> z, z = 1`, `y` reaches
+  `f`, which reads `z`, initialized after the file's entry `x` that contains
+  `y`. A read binding is compared, in its own struct, with the entry of that
+  struct that contains `b`.
+- **A lambda's own bindings do not count**: they are initialized during the
+  call. Their order is checked within their own struct.
+- **File fields count**: in `f = x -> c, a: f(1), c: 2`, the field `a`
+  reads `c` too early.
+- **`ensure` entries in specs are evaluated in place**, so they are checked
+  like computed bindings. Specs see the whole file, which is initialized
+  before any spec runs.
+- **"Mentions" is conservative**: a lambda passed as a value counts as
+  possibly called.
+- **The message** gives the chain, as in section 3.5: "'f_res' at 4:3 is
+  used before it is initialized: f_res calls f, f calls g, g reads f_res".
+- `lib/init_order.ml`, run by `Check.file` right after lowering.
+
+### Tests
+
+Section 3.5's two examples, the nested case, file fields, an `ensure`, a
+lambda passed as a value, and a binding that reads itself through a
+lambda; the invoice example passes.
+
+---
+
+## Step 9: the evaluator (`lib/eval.ml`)
+
+### Design
+
+- **Values**: numbers (`Num`), strings, labels, lists, records, closures,
+  built-ins (`length`, `map` and the others can be passed as values), and
+  opaque tokens for `?A`.
+- **Structs**: lambda bindings are created first, with every binding of the
+  struct in scope, then computed bindings are evaluated in source order. A
+  record keeps its fields; a block gives its result. Reading a binding
+  before it is initialized is an internal error, which step 8 rules out.
+- **Function identity** (design draft, section 5.1): a closure carries its
+  lambda's site, the lambda's source position, unique within a file, so the
+  core form needs no change; and its identity captures, computed in a pass
+  before evaluation: the outside variables of every sibling lambda it can
+  reach, using the checker's dependency analysis. Two closures are `==` iff
+  they have the same site and equal captures. Captures are read when
+  comparing, since a sibling's capture may not be initialized when the
+  closure is created.
+- **`==`** is structural, with record fields in any order, and wheel
+  equality on numbers (`0 / 0 == 0 / 0`).
+- **Runtime errors**: none for checked programs, except running out of
+  stack, reported as an error.
+
+### Tests
+
+Arithmetic and exactness, records, blocks, closures, recursion and mutual
+recursion, built-ins, and section 5.1's examples: `adder(1) == adder(1)`,
+and `make(1) != make(2)` through a sibling.
+
+---
+
+## Step 10: running specs (`lib/run.ml`, `duetto-test`)
+
+### Design
+
+- **Generators**, driven by `some(T)`'s expanded type:
+
+  | Type | Generated |
+  | --- | --- |
+  | `Num` | `0`, `1`, a random whole number in 2..100, or `1/2` |
+  | `String` | 0 to 5 characters from a small alphabet, `""` included |
+  | label union | one of its labels, uniformly |
+  | list | 0 to 5 elements |
+  | exact record | its fields |
+  | `?A` | opaque tokens from a pool of 3 per variable per case, so that equal values occur (section 7.3) |
+  | rigid row (`..`, `..?R`) | 0 to 2 extra fields of opaque tokens, with names outside the row's lacks set; a shared `..?R` has the same extra fields at every occurrence in a case |
+
+  Negative numbers, more fractions, infinity and bottom come later
+  (design draft, section 13.1).
+- **Randomness**: a small splitmix64 generator of our own, so that a seed
+  replays the same cases on any OCaml version.
+- **Cases**: 100 per spec that uses `some`, and one run for a spec that does
+  not. The default seed is fixed, so runs are deterministic (section 2);
+  `--seed` varies it.
+- **A failure** reports the spec's title, the failing `ensure`'s position,
+  the case number and the seed, and every value `some` generated, printed
+  in Duetto syntax. Shrinking comes later.
+- **`duetto-test file.duetto`** type-checks, evaluates the file, runs every
+  spec, prints a line per spec, and exits non-zero if one fails.
+
+### Tests
+
+Generators (determinism by seed, each table row, token collisions, shared
+rows), the runner (passing and failing specs, the report), and the
+acceptance test: every spec of `examples/invoice.duetto` passes.
+
+---
+
+### Decisions confirmed for steps 8 to 10
+
+1. **The initialization-order check runs right after lowering**, with the
+   chain message of section 3.5, and covers spec bodies too.
+2. **A lambda's identity is its source position.**
+3. **The generator table above**, including 0 to 2 extra token fields for
+   open rows.
+4. **Determinism**: our own splitmix64, a fixed default seed, and
+   `--seed`.
+5. **Case counts**: 100 for a spec with `some`, one run otherwise.
+6. **A separate `duetto-test` executable**; `duetto-check` is unchanged.
+7. **Shrinking is deferred.**
 
