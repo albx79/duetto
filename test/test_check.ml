@@ -9,11 +9,17 @@ let check_source src =
   let core = fst (Duetto.Lower.file (Duetto.Parse.parse (Lexing.from_string src))) in
   let usages = fst (Duetto.Spec.file core) in
   let candidates = Duetto.Extract.file core usages in
-  let signatures = Hashtbl.create 8 in
+  let signatures = Hashtbl.create 8 and provenance = Hashtbl.create 8 in
   List.iter
-    (fun (c : Duetto.Extract.candidate) -> Hashtbl.replace signatures c.usage.field.id c.scheme)
+    (fun (c : Duetto.Extract.candidate) ->
+      Hashtbl.replace signatures c.usage.field.id c.scheme;
+      Hashtbl.replace provenance c.usage.field.id (Duetto.Extract.provenance c))
     candidates;
-  ignore (Duetto.Infer.check ~signatures core);
+  ignore
+    (Duetto.Infer.check ~signatures
+       ~provenance:(fun id ->
+         Option.value ~default:Duetto.Infer.no_provenance (Hashtbl.find_opt provenance id))
+       core);
   List.map
     (fun (c : Duetto.Extract.candidate) -> (c.usage.field.name, Duetto.Scheme.to_string c.scheme))
     candidates
@@ -111,8 +117,33 @@ let () =
              reported at the expression that causes it. *)
           rejects "a body of the wrong type" "f: x -> \"s\", spec s { ensure f(1) == 1 }"
             "The expression at :1:9 has type String, but Num is expected";
-          rejects "a body that returns an unobserved label, for now"
+        ] );
+      ( "messages naming the specs",
+        [
+          (* Step 7b: messages that say what the specs observed (formal
+             core, sections 7.4 and 8.2). *)
+          rejects "R17: an unobserved result label"
             "same: (a, b) -> a == b, spec s { ensure same(1, 1) == 'true }"
-            "The label 'false from :1:17 can reach 'same' at :1:1, which does not accept it";
+            "'same' returns 'false (from :1:17) at its result, but its specs only observe or handle 'true there (spec 's' (:1:41))";
+          rejects "R6: a case returns an unobserved label"
+            "cmp: (a, b) -> case a == b { 'true -> 'lt, 'false -> 'gt }, spec s { ensure cmp(1, 2) == 'lt }"
+            "'cmp' returns 'gt (from :1:54) at its result, but its specs only observe or handle 'lt there (spec 's' (:1:77))";
+          rejects "R21: an unobserved label in a returned function"
+            "mk: () -> { compare: (a, b) -> case a == b { 'true -> 'eq, 'false -> 'lt } }, spec s { c = mk(), ensure c.compare(1, 2) == 'lt }"
+            "'mk' returns 'eq (from :1:55) at the result of field 'compare' of its result, but its specs only observe or handle 'lt there (spec 's' (:1:92))";
+          (* The label comes from g, and the set it reaches is f's result:
+             label sets of locals are shared by every check (section 3.2). *)
+          rejects "R18: one field widens a label set another returns"
+            "v = 'a, f: () -> v, g: () -> length([v, 'b]), spec P { ensure f() == 'a }, spec Q { ensure g() == 2 }"
+            "'f' returns 'b (from :1:41) at its result, but its specs only observe or handle 'a there (spec 'P' (:1:63))";
+          rejects "R20: elements where the specs saw an empty list"
+            "keep: xs -> xs, spec s { xs = some([Num]), ensure keep(xs) == [] }"
+            "'keep' returns Num at the elements of its result (:1:13), but its specs only observed an empty list there (spec 's' (:1:51)); add a spec that observes a non-empty one";
+          rejects "R22: an unobserved field"
+            "mk: () -> { compare: (a, b) -> case a == b { 'true -> 'eq, 'false -> 'lt }, name: \"by value\" }, spec s { c = mk(), ensure c.compare(1, 1) == 'eq, ensure c.compare(1, 2) == 'lt }"
+            "'mk' returns the field 'name' at its result (:1:11), which no spec observes; its specs observe only 'compare' there (spec 's' (:1:110))";
+          rejects "a case on a parameter misses a label the specs pass"
+            "f: x -> case x { 'a -> 1 }, spec s { ensure f('a) == 1, ensure f('b) == 2 }"
+            "The case at :1:9 does not handle 'b, which spec 's' (:1:64) passes to parameter 1 of 'f'";
         ] );
     ]

@@ -25,7 +25,7 @@ section 7.4:
 | 6b | Extraction: matching, choice and generic diagnostics (`lib/extract.ml`) | done |
 | 6c | Dedicated extraction diagnostics (`lib/extract.ml`, `lib/diagnostic.ml`) | done |
 | 7a | `[Check]`: skolemizing copy, checking each field (`lib/path.ml`, `lib/infer.ml`) | done |
-| 7b | Checking messages: paths in unification failures, result handlers, label sources | planned below |
+| 7b | Checking messages: paths in unification failures, result handlers, label sources | done |
 | 7c | Re-typing specs against signatures (`lib/spec.ml`) | planned below |
 | 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | planned below |
 
@@ -387,6 +387,37 @@ file.
   locals and computed fields; R5, R9, R12, R19 and two other failures are
   rejected with exact messages. `examples/invoice.duetto` also checks in
   full, with the signatures its comments state; 7d makes that a test.
+
+### Step 7b: implemented
+
+- **Failure paths.** `Unify.unify_at_path` raises `Error_at (failure,
+  path)`, the path of the innermost subterms being unified; a record's
+  row failures are at the record's path. `Unify.unify` keeps its interface
+  and its `Error` exception for every other caller.
+- **Label sources.** A lower bound's source is now a
+  `Diagnostic.label_origin`: a position, as before, or `Passed`, the specs
+  that pass the label to a position of the field being checked.
+  `Ty.fresh_labels ~lower` still takes positions; `~origins` takes any
+  source.
+- **Result handlers.** `Diagnostic.handler_kind` has a fourth kind,
+  `Result_of`: a position of the field being checked, with the specs that
+  observed it. `Unhandled_label` also reports the labels the handler
+  accepts.
+- **Provenance.** `Infer.provenance` is what a signature owes to its specs:
+  the spec uses at each position, with what each observed there, and the
+  positions where `Never` came from an empty list. `Extract.provenance`
+  builds it from a candidate's `origins` and `empty_lists`;
+  `Infer.check ~provenance` takes it per field.
+- With it, `Infer.instantiate ~own` gives the field's own signature
+  descriptive label sources at its parameters and result handlers at its
+  results, and `check_against` tracks the path within the signature, so
+  that a failure there becomes `Unobserved_field` (R22) or
+  `Empty_list_result` (R20, matched exactly against the candidate's
+  `empty_lists`).
+- `test/test_check.ml` checks R6, R17, R18, R20, R21, R22 and a
+  non-exhaustive case on a parameter with exact messages that name the
+  specs; `test/test_unify.ml` checks failure paths. The invoice example
+  still checks in full.
 
 ### Decisions confirmed for 7a
 

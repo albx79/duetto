@@ -42,6 +42,19 @@ type env = {
 let empty_env () =
   { level = 0; vars = Int_map.empty; fields = Signatures (Hashtbl.create 8); cases = ref [] }
 
+(* What a field's signature owes to its specs, for messages while the field
+   is checked (formal core, section 7.4, step 5). *)
+type provenance = {
+  (* The spec uses that supplied this position of the signature, each with
+     the labels or fields it observed there. *)
+  sources : Path.t -> (Diagnostic.spec_use * string list) list;
+  (* The positions where Never came from specs that only observed an empty
+     list, and those specs. *)
+  empty_lists : (Path.t * Diagnostic.spec_use list) list;
+}
+
+let no_provenance = { sources = (fun _ -> []); empty_lists = [] }
+
 let error e = raise (Diagnostic.Error e)
 let position (loc : Ast.location) = loc.start_pos
 
@@ -66,11 +79,16 @@ let unit = Record ([], Closed)
    variable and row variable becomes, instead of a fresh flexible one: a
    rigid variable for a spec's some(T) (section 5.2), and for a field's
    own signature when it is checked (step 7). They are called at every
-   occurrence, so they must return the same result for the same id. *)
-let instantiate ?(polarity = Positive) ?type_var ?row_var ~(origin : Position.t) ~name level
+   occurrence, so they must return the same result for the same id.
+
+   [own], when given, says that this is the signature of the field being
+   checked, with what it owes to its specs: a label set the body receives
+   then comes from the specs that pass it, and one the body returns is
+   restricted to what its specs observe, so that messages can say so. *)
+let instantiate ?(polarity = Positive) ?type_var ?row_var ?own ~(origin : Position.t) ~name level
     (s : Scheme.t) =
   let types = Hashtbl.create 8 and rows = Hashtbl.create 8 in
-  let rec copy polarity = function
+  let rec copy polarity path = function
     | Scheme.Num -> Num
     | Scheme.String -> String
     | Scheme.Never ->
@@ -78,16 +96,31 @@ let instantiate ?(polarity = Positive) ?type_var ?row_var ~(origin : Position.t)
          | Positive -> fresh_var ~level
          | Negative -> Never)
     | Scheme.Labels set ->
-        (match polarity with
-         | Positive -> fresh_labels ~lower:(List.map (fun l -> (l, origin)) set) ()
-         | Negative -> fresh_labels ~upper:[ (set, { at = origin; kind = Signature name }) ] ())
-    | Scheme.List t -> List (copy polarity t)
+        (match polarity, own with
+         | Positive, None -> fresh_labels ~lower:(List.map (fun l -> (l, origin)) set) ()
+         | Negative, None -> fresh_labels ~upper:[ (set, { at = origin; kind = Signature name }) ] ()
+         | Positive, Some provenance ->
+             let sources = provenance.sources path in
+             let passing label =
+               List.filter_map (fun (use, observed) -> if List.mem label observed then Some use else None) sources
+             in
+             fresh_labels
+               ~origins:
+                 (List.map
+                    (fun l -> (l, Diagnostic.Passed { where = Path.of_field name path; specs = passing l }))
+                    set)
+               ()
+         | Negative, Some provenance ->
+             let observers = List.map fst (provenance.sources path) in
+             let kind = Diagnostic.Result_of { field = name; where = Path.its path; observers } in
+             fresh_labels ~upper:[ (set, { at = origin; kind }) ] ())
+    | Scheme.List t -> List (copy polarity (Path.child path Path.Element) t)
     | Scheme.Record (fields, row) ->
-        let fields = List.map (fun (f, t) -> (f, copy polarity t)) fields in
+        let fields = List.map (fun (f, t) -> (f, copy polarity (Path.child path (Path.Field f)) t)) fields in
         Record (fields, copy_row row)
     | Scheme.Function (params, result) ->
-        let params = List.map (copy (flip polarity)) params in
-        Function (params, copy polarity result)
+        let params = List.mapi (fun i t -> copy (flip polarity) (Path.child path (Path.Parameter i)) t) params in
+        Function (params, copy polarity (Path.child path Path.Result) result)
     | Scheme.Var x ->
         (match type_var with
          | Some f -> f x
@@ -112,7 +145,7 @@ let instantiate ?(polarity = Positive) ?type_var ?row_var ~(origin : Position.t)
                   Hashtbl.add rows r row;
                   row))
   in
-  copy polarity s.body
+  copy polarity [] s.body
 
 (* Marks the variables deeper than [level] as generalized. Only variables
    created while typing the binding are that deep: anything reachable from
@@ -248,36 +281,37 @@ let written_arity params =
   | [ Record (fields, row) ] when record_fields fields row = ([], Closed) -> 0
   | _ -> List.length params
 
+(* Turns a unification failure into a diagnostic at [loc]. [before] are
+   snapshots of the actual and expected types, taken before unifying. *)
+let report loc before failure =
+  let position = position loc in
+  let rigid_detail r = Printf.sprintf "%s stands for any type in %s" r.rigid_name r.rigid_scope in
+  let detail =
+    match failure with
+    | Unify.Infinite _ -> error (Diagnostic.Infinite_type { position })
+    (* Reported where the label and the case are, wherever the two sets
+       happened to meet. *)
+    | Unify.Unhandled_label { label; origin; handler; handled } ->
+        error
+          (Diagnostic.Unhandled_label
+             { label; origin; handler = handler.at; handler_kind = handler.kind; handled })
+    | Unify.Clash (Rigid r, _) | Unify.Clash (_, Rigid r) -> Some (rigid_detail r)
+    | Unify.Clash _ -> None
+    | Unify.Fixed_row r ->
+        Some (Printf.sprintf "'%s' stands for any other fields in %s" (rigid_row_to_string r) r.rigid_row_scope)
+    | Unify.Missing_field f -> Some (Printf.sprintf "the field '%s' is missing" f)
+    | Unify.Extra_field f -> Some (Printf.sprintf "the field '%s' is not expected" f)
+    | Unify.Duplicate_field f -> Some (Printf.sprintf "the field '%s' would appear twice" f)
+    | Unify.Arity (e, a) -> Some (Printf.sprintf "a function with %d parameters cannot take %d" a e)
+  in
+  match strings_of_snapshots before with
+  | [ actual; expected ] -> error (Diagnostic.Type_mismatch { actual; expected; detail; position })
+  | _ -> assert false
+
 (* Unifies, and turns a failure into a diagnostic at [loc]. *)
 let unify_at loc ~expected ~actual =
   let before = [ snapshot actual; snapshot expected ] in
-  try Unify.unify expected actual with
-  | Unify.Error failure ->
-      let position = position loc in
-      let rigid_detail r = Printf.sprintf "%s stands for any type in %s" r.rigid_name r.rigid_scope in
-      let detail =
-        match failure with
-        | Unify.Infinite _ -> error (Diagnostic.Infinite_type { position })
-        (* Reported where the label and the case are, wherever the two
-           sets happened to meet. *)
-        | Unify.Unhandled_label { label; origin; handler } ->
-            error
-              (Diagnostic.Unhandled_label
-                 { label; origin; handler = handler.at; handler_kind = handler.kind })
-        | Unify.Clash (Rigid r, _) | Unify.Clash (_, Rigid r) -> Some (rigid_detail r)
-        | Unify.Clash _ -> None
-        | Unify.Fixed_row r ->
-            Some (Printf.sprintf "'%s' stands for any other fields in %s" (rigid_row_to_string r) r.rigid_row_scope)
-        | Unify.Missing_field f -> Some (Printf.sprintf "the field '%s' is missing" f)
-        | Unify.Extra_field f -> Some (Printf.sprintf "the field '%s' is not expected" f)
-        | Unify.Duplicate_field f -> Some (Printf.sprintf "the field '%s' would appear twice" f)
-        | Unify.Arity (e, a) ->
-            Some (Printf.sprintf "a function with %d parameters cannot take %d" a e)
-      in
-      (match strings_of_snapshots before with
-       | [ actual; expected ] ->
-           error (Diagnostic.Type_mismatch { actual; expected; detail; position })
-       | _ -> assert false)
+  try Unify.unify expected actual with Unify.Error failure -> report loc before failure
 
 let rec infer env (e : Core.expr) : ty =
   match e.node with
@@ -486,13 +520,18 @@ let skolems ~field (s : Scheme.t) =
   in
   (type_var, row_var)
 
-(* Checks [e] against [expected]. A lambda checked against a function type
-   with as many parameters takes the parameter types from it, and its body
-   is checked against the result, so that a conflict is reported where it
-   is, as in [x + 1] for a parameter of a generic type, not at the whole
+(* Checks [e] against [expected], the part of the field [name]'s own
+   signature at [path]. A lambda checked against a function type with as
+   many parameters takes the parameter types from it, and its body is
+   checked against the result, so that a conflict is reported where it is,
+   as in [x + 1] for a parameter of a generic type, not at the whole
    lambda. Anything else is inferred, then unified. Both find the same
-   constraints (formal core, section 7.2), in a different order. *)
-let rec check_against env (e : Core.expr) expected =
+   constraints (formal core, section 7.2), in a different order.
+
+   The path of a failure within the signature tells two cases apart (step
+   7b): a field the specs do not observe in a result (R22), and a value
+   where the specs only observed an empty list (R20). *)
+let rec check_against ~name ~provenance ~path env (e : Core.expr) expected =
   match e.node, repr expected with
   | Core.Lambda (params, body), Function (expected_params, result)
     when List.length params = written_arity expected_params ->
@@ -500,10 +539,29 @@ let rec check_against env (e : Core.expr) expected =
       let vars =
         List.fold_left2 (fun vars (p : Core.var) t -> Int_map.add p.id t vars) env.vars params types
       in
-      check_against { env with vars } body result
+      check_against ~name ~provenance ~path:(Path.child path Path.Result) { env with vars } body result
   | _ ->
       let actual = infer env e in
-      unify_at e.loc ~expected ~actual
+      let before = [ snapshot actual; snapshot expected ] in
+      (try Unify.unify_at_path expected actual with
+       | Unify.Error_at (failure, within) ->
+           let at = path @ within in
+           let sources = provenance.sources at in
+           (match failure with
+            | Unify.Extra_field extra when not (Path.negative at) ->
+                error
+                  (Diagnostic.Unobserved_field
+                     { field = name; extra; where = Path.its at; position = position e.loc;
+                       observers = List.map fst sources;
+                       observed = List.fold_left (fun acc (_, fs) -> union acc fs) [] sources })
+            | Unify.Clash (Never, actual) when List.mem_assoc at provenance.empty_lists ->
+                error
+                  (Diagnostic.Empty_list_result
+                     { field = name; actual = to_string actual; where = Path.its at; position = position e.loc;
+                       observers = List.assoc at provenance.empty_lists })
+            | failure -> report e.loc before failure))
+
+and union xs ys = List.fold_left (fun xs y -> if List.mem y xs then xs else xs @ [ y ]) xs ys
 
 (* Checks a file's production code against its fields' signatures (formal
    core, section 7): the locals are inferred, then each field's body is
@@ -511,8 +569,11 @@ let rec check_against env (e : Core.expr) expected =
    rigid variables ([Check]). Every local is generalized, so each check is
    independent of the others, except for the label sets of locals, which
    every check shares (section 3.2). Returns the locals' types, and the
-   warnings found once every check is done. *)
-let check ~signatures (f : Core.file) =
+   warnings found once every check is done.
+
+   [provenance] gives, for each field by id, what its signature owes to
+   its specs, so that messages can name them (step 7b). *)
+let check ~signatures ?(provenance = fun _ -> no_provenance) (f : Core.file) =
   let locals = List.filter (fun (b : Core.binding) -> not b.is_field) f.bindings in
   let start = { (empty_env ()) with fields = Signatures signatures } in
   let env = infer_bindings start locals in
@@ -525,11 +586,12 @@ let check ~signatures (f : Core.file) =
           | None -> invalid_arg ("Infer.check: no signature for " ^ b.var.name)
         in
         let type_var, row_var = skolems ~field:b.var.name s in
+        let provenance = provenance b.var.id in
         let expected =
-          instantiate ~polarity:Negative ~type_var ~row_var ~origin:(position b.var.loc) ~name:b.var.name
-            env.level s
+          instantiate ~polarity:Negative ~type_var ~row_var ~own:provenance ~origin:(position b.var.loc)
+            ~name:b.var.name env.level s
         in
-        check_against env b.value expected
+        check_against ~name:b.var.name ~provenance ~path:[] env b.value expected
       end)
     f.bindings;
   let types = List.map (fun (b : Core.binding) -> (b.var, Int_map.find b.var.id env.vars)) locals in

@@ -1,17 +1,35 @@
 type position = Position.t
 
-(* What restricts a label set, for messages: a case, an ensure, or the
-   signature of a field or built-in, by name. *)
-type handler_kind =
-  | Case
-  | Ensure
-  | Signature of string
-
-(* A use of a field in a spec, for extraction messages. *)
+(* A use of a field in a spec, for messages. *)
 type spec_use = {
   spec : string;
   at : position;
 }
+
+(* What restricts a label set, for messages: a case, an ensure, the
+   signature of a field or built-in used somewhere, or a position of the
+   field being checked, which only the labels its specs observe or handle
+   may reach (formal core, section 7.2). *)
+type handler_kind =
+  | Case
+  | Ensure
+  | Signature of string
+  | Result_of of {
+      field : string;
+      (* "its result" *)
+      where : string;
+      observers : spec_use list;
+    }
+
+(* Where a label comes from, for messages: an expression, or the specs
+   that pass it to a field being checked (formal core, section 7.2). *)
+type label_origin =
+  | At of position
+  | Passed of {
+      (* "parameter 1 of 'f'" *)
+      where : string;
+      specs : spec_use list;
+    }
 
 (* Why no use of a field can supply its signature (formal core, sections
    6.4 and 8.2). A [where] is a phrase naming a position in the field's
@@ -226,9 +244,32 @@ type error =
     }
   | Unhandled_label of {
       label: string;
-      origin: position;
+      origin: label_origin;
       handler: position;
       handler_kind: handler_kind;
+      (* The labels the handler does accept. *)
+      handled: string list;
+    }
+
+  (* Checking a field against its signature (formal core, section 7.2). *)
+  (* R22: the field returns a record with a field no spec observes. *)
+  | Unobserved_field of {
+      field: string;
+      extra: string;
+      (* "its result" *)
+      where: string;
+      position: position;
+      observers: spec_use list;
+      observed: string list;
+    }
+  (* R20: the field returns a value where its specs only observed an
+     empty list. *)
+  | Empty_list_result of {
+      field: string;
+      actual: string;
+      where: string;
+      position: position;
+      observers: spec_use list;
     }
 
   (* Signature extraction (lib/extract.ml). *)
@@ -271,6 +312,20 @@ let string_of_labels labels = and_list (List.map (fun l -> "'" ^ l) labels)
 
 let both_or_all n = if n = 2 then "both" else "all of them"
 
+(* "from 4:9", or "which spec 'P' (1:30) passes to parameter 1 of 'f'" *)
+let string_of_origin = function
+  | At p -> "from " ^ string_of_position p
+  | Passed { where; specs } ->
+      Printf.sprintf "which %s %s to %s"
+        (and_list (List.map string_of_use specs))
+        (if List.length specs = 1 then "passes" else "pass")
+        where
+
+(* " (spec 'P' (1:30))", or nothing when no spec is known. *)
+let string_of_observers = function
+  | [] -> ""
+  | uses -> " (" ^ and_list (List.map string_of_use uses) ^ ")"
+
 (* [name] is the field whose signature could not be extracted; [where]
    phrases already name it where needed. *)
 let string_of_conflict name = function
@@ -295,6 +350,8 @@ let string_of_conflict name = function
         | Case -> ("The case in " ^ string_of_use handler, "does not handle")
         | Ensure -> ("The ensure in " ^ string_of_use handler, "does not accept")
         | Signature f -> (Printf.sprintf "'%s', used in %s," f (string_of_use handler), "does not accept")
+        (* Only checking a field produces this kind; extraction never does. *)
+        | Result_of { field; _ } -> (Printf.sprintf "'%s'" field, "does not accept")
       in
       Printf.sprintf "%s %s '%s, which %s %s at %s" who verb label (string_of_use observer)
         (if observed then "observes" else "handles") where
@@ -532,17 +589,48 @@ let string_of_error = function
         (string_of_position position) expected
         (if expected = 1 then "" else "s") actual
 
-  | Unhandled_label { label; origin; handler; handler_kind = Case } ->
+  | Unhandled_label { label; origin = At origin; handler; handler_kind = Case; _ } ->
       Printf.sprintf "The label '%s from %s can reach the case at %s, which does not handle it"
         label (string_of_position origin) (string_of_position handler)
 
-  | Unhandled_label { label; origin; handler; handler_kind = Ensure } ->
+  | Unhandled_label { label; origin = At origin; handler; handler_kind = Ensure; _ } ->
       Printf.sprintf "The label '%s from %s can reach the ensure at %s, which needs 'true or 'false"
         label (string_of_position origin) (string_of_position handler)
 
-  | Unhandled_label { label; origin; handler; handler_kind = Signature name } ->
+  | Unhandled_label { label; origin = At origin; handler; handler_kind = Signature name; _ } ->
       Printf.sprintf "The label '%s from %s can reach '%s' at %s, which does not accept it"
         label (string_of_position origin) name (string_of_position handler)
+
+  (* A non-exhaustive case on a parameter of the field being checked. *)
+  | Unhandled_label { label; origin = Passed _ as origin; handler; handler_kind = Case; _ } ->
+      Printf.sprintf "The case at %s does not handle '%s, %s"
+        (string_of_position handler) label (string_of_origin origin)
+
+  | Unhandled_label { label; origin = Passed _ as origin; handler; handler_kind = Ensure; _ } ->
+      Printf.sprintf "The label '%s, %s, can reach the ensure at %s, which needs 'true or 'false"
+        label (string_of_origin origin) (string_of_position handler)
+
+  | Unhandled_label { label; origin = Passed _ as origin; handler; handler_kind = Signature name; _ } ->
+      Printf.sprintf "The label '%s, %s, can reach '%s' at %s, which does not accept it"
+        label (string_of_origin origin) name (string_of_position handler)
+
+  (* R6, R17, R21: the field returns a label that no spec observes. *)
+  | Unhandled_label { label; origin; handler_kind = Result_of { field; where; observers }; handled; _ } ->
+      Printf.sprintf "'%s' returns '%s (%s) at %s, but its specs only observe or handle %s there%s"
+        field label (string_of_origin origin) where
+        (if handled = [] then "no label" else string_of_labels handled)
+        (string_of_observers observers)
+
+  | Unobserved_field { field; extra; where; position; observers; observed } ->
+      Printf.sprintf "'%s' returns the field '%s' at %s (%s), which no spec observes; its specs observe only %s there%s"
+        field extra where (string_of_position position)
+        (and_list (List.map (fun f -> "'" ^ f ^ "'") observed))
+        (string_of_observers observers)
+
+  | Empty_list_result { field; actual; where; position; observers } ->
+      Printf.sprintf
+        "'%s' returns %s at %s (%s), but its specs only observed an empty list there%s; add a spec that observes a non-empty one"
+        field actual where (string_of_position position) (string_of_observers observers)
 
   | Unused_field { name; position } ->
       Printf.sprintf "No spec uses '%s', declared at %s" name (string_of_position position)

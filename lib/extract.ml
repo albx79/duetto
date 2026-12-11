@@ -828,6 +828,28 @@ let explain (field : Core.var) usages failures =
        | r :: _, [] -> unconstrained_at r
        | [], [] -> invalid_arg "Extract.explain: no failures")
 
+(* What a selected signature owes to its specs, for the messages of
+   production checking (formal core, section 7.4, step 5): the spec uses
+   that supplied each position, with the labels or fields each observed
+   there, and the positions where Never came from an empty list. *)
+let provenance (c : candidate) =
+  let observed path (u : Spec.usage) =
+    match labels_at path u, record_at path u with
+    | Some l, _ when Path.negative path -> lower_bound l
+    | Some l, _ -> union (lower_bound l) (Option.value ~default:[] (upper_bound l))
+    | None, Some (fields, _) -> List.map fst fields
+    | None, None -> []
+  in
+  {
+    Infer.sources =
+      (fun path ->
+        List.concat_map
+          (fun (o : origin) ->
+            if o.path = path then List.map (fun u -> (spec_use u, observed path u)) o.usages else [])
+          c.origins);
+    empty_lists = List.map (fun (o : origin) -> (o.path, List.map spec_use o.usages)) c.empty_lists;
+  }
+
 let diagnostic usages = function
   | Unused field -> Diagnostic.Unused_field { name = field.name; position = field.loc.start_pos }
   | No_candidate (field, failures) ->

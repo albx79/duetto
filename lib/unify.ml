@@ -27,18 +27,23 @@ type failure =
      a record (the lacks invariant). *)
   | Duplicate_field of string
   (* A label that may flow into a label set is not handled there: the
-     label, where it came from, and the case or signature that excludes
-     it (formal core, section 3.2). *)
+     label, where it came from, the case or signature that excludes it, and
+     the labels that one handles (formal core, section 3.2). *)
   | Unhandled_label of {
       label : string;
-      origin : Position.t;
+      origin : Diagnostic.label_origin;
       handler : handler;
+      handled : string list;
     }
   (* A rigid row would have to be another row, or closed: it stands for
      other fields that are fixed but unknown. *)
   | Fixed_row of rigid_row
 
 exception Error of failure
+
+(* A failure, and where it happened: the path of the subterms being unified
+   when it did, within the two types given to [unify_at_path]. *)
+exception Error_at of failure * Path.t
 
 let fail f = raise (Error f)
 
@@ -97,15 +102,15 @@ let check_bounds l =
   List.iter
     (fun (label, origin) ->
       match List.find_opt (fun (set, _) -> not (List.mem label set)) l.upper with
-      | Some (_, handler) -> fail (Unhandled_label { label; origin; handler })
+      | Some (set, handler) -> fail (Unhandled_label { label; origin; handler; handled = set })
       | None -> ())
     l.lower
 
-(* {'label} ⊆ ℓ: the label may flow into the set, from [origin]. *)
-let add_lower l label origin =
+(* {'label} ⊆ ℓ: the label may flow into the set, from [at]. *)
+let add_lower l label at =
   let l = label_repr l in
   if not (List.mem_assoc label l.lower) then begin
-    l.lower <- l.lower @ [ (label, origin) ];
+    l.lower <- l.lower @ [ (label, Diagnostic.At at) ];
     check_bounds l
   end
 
@@ -154,9 +159,14 @@ let bind_row rv fields rest =
    with Occurs -> fail (Infinite (Record (fields, rest))));
   rv.row_link <- Some (fields, rest)
 
-(* Makes [expected] and [actual] equal. The order only matters for the
-   failure reported. *)
-let rec unify expected actual =
+(* Makes [expected] and [actual] equal, at [path] within the types given to
+   [unify_at_path]. A failure is reported with the path of the innermost
+   subterms being unified: the first frame to see it adds its path, and
+   outer frames pass it on. *)
+let rec unify_path path expected actual =
+  try unify_here path expected actual with Error f -> raise (Error_at (f, path))
+
+and unify_here path expected actual =
   let expected = repr expected and actual = repr actual in
   match expected, actual with
   | Var v, Var u when v == u -> ()
@@ -165,19 +175,20 @@ let rec unify expected actual =
   | Num, Num | String, String | Never, Never -> ()
   | Rigid e, Rigid a when e.rigid_id = a.rigid_id -> ()
   | Labels e, Labels a -> merge_labels e a
-  | List e, List a -> unify e a
+  | List e, List a -> unify_path (Path.child path Path.Element) e a
   | Function (pe, re), Function (pa, ra) ->
       let ne = List.length pe and na = List.length pa in
       if ne <> na then fail (Arity (ne, na));
-      List.iter2 unify pe pa;
-      unify re ra
-  | Record (fe, re), Record (fa, ra) -> unify_records (record_fields fe re) (record_fields fa ra)
+      List.iteri (fun i (e, a) -> unify_path (Path.child path (Path.Parameter i)) e a) (List.combine pe pa);
+      unify_path (Path.child path Path.Result) re ra
+  | Record (fe, re), Record (fa, ra) ->
+      unify_records path (record_fields fe re) (record_fields fa ra)
   | _ -> fail (Clash (expected, actual))
 
 (* Records unify field by field, with row tails absorbing missing fields
    (formal core, section 3.3). The rows are settled first, then the common
-   fields are unified. *)
-and unify_records (fe, re) (fa, ra) =
+   fields are unified. A failure of the rows is at the record's path. *)
+and unify_records path (fe, re) (fa, ra) =
   let only_e = List.filter (fun (f, _) -> not (List.mem_assoc f fa)) fe in
   let only_a = List.filter (fun (f, _) -> not (List.mem_assoc f fe)) fa in
   let missing () =
@@ -222,6 +233,16 @@ and unify_records (fe, re) (fa, ra) =
   List.iter
     (fun (f, te) ->
       match List.assoc_opt f fa with
-      | Some ta -> unify te ta
+      | Some ta -> unify_path (Path.child path (Path.Field f)) te ta
       | None -> ())
     fe
+
+(* Makes [expected] and [actual] equal. The order only matters for the
+   failure reported. A failure raises [Error_at], with its path within
+   these two types. *)
+let unify_at_path expected actual = unify_path [] expected actual
+
+(* The same, for callers that do not need the path: a failure raises
+   [Error]. *)
+let unify expected actual =
+  try unify_at_path expected actual with Error_at (f, _) -> raise (Error f)

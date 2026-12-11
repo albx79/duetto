@@ -15,12 +15,16 @@ let describe = function
   | U.Missing_field f -> "missing field: " ^ f
   | U.Extra_field f -> "extra field: " ^ f
   | U.Duplicate_field f -> "duplicate field: " ^ f
-  | U.Unhandled_label { label; origin; handler } ->
-      Printf.sprintf "unhandled: '%s from %d:%d, %s at %d:%d" label origin.line origin.column
+  | U.Unhandled_label { label; origin; handler; _ } ->
+      Printf.sprintf "unhandled: '%s from %s, %s at %d:%d" label
+        (match origin with
+         | Duetto.Diagnostic.At p -> Printf.sprintf "%d:%d" p.line p.column
+         | Duetto.Diagnostic.Passed { where; _ } -> where)
         (match handler.kind with
          | Duetto.Diagnostic.Case -> "case"
          | Duetto.Diagnostic.Ensure -> "ensure"
-         | Duetto.Diagnostic.Signature name -> name)
+         | Duetto.Diagnostic.Signature name -> name
+         | Duetto.Diagnostic.Result_of { field; _ } -> "result of " ^ field)
         handler.at.line handler.at.column
   | U.Fixed_row r -> "fixed row: " ^ rigid_row_to_string r
 
@@ -44,6 +48,14 @@ let check_failure name e a expected =
       Alcotest.(check string) name expected actual
 
 let fn params result = Function (params, result)
+
+(* [unify_at_path e a] must fail with [expected] at [path]. *)
+let check_path e a expected path =
+  match U.unify_at_path e a with
+  | () -> Alcotest.failf "expected %s; actual: success" expected
+  | exception U.Error_at (f, actual_path) ->
+      Alcotest.(check string) "failure" expected (describe f);
+      Alcotest.(check string) "path" (Duetto.Path.to_string path) (Duetto.Path.to_string actual_path)
 
 let row ?(level = 0) lacks = fresh_row ~level ~lacks:(Names.of_list lacks)
 let rvar_of = function Row_var r -> r | Closed | Rigid_row _ -> invalid_arg "rvar_of"
@@ -288,7 +300,7 @@ let () =
       let l = labels ~lower:[ ("a", (1, 1)) ] () in
       U.add_lower (lvar_of l) "a" (at 9 9);
       Alcotest.(check bool) "a label keeps where it first came from" true
-        ((lvar_of l).lower = [ ("a", at 1 1) ]));
+        ((lvar_of l).lower = [ ("a", Duetto.Diagnostic.At (at 1 1)) ]));
     Alcotest.test_case "a bound added to one side of a merge" `Quick (fun () ->
       (* Merged variables share their bounds from then on. *)
       let one = labels () and other = labels ~lower:[ ("b", (1, 5)) ] () in
@@ -368,4 +380,23 @@ let () =
       check_failure "not if the rigid row might contain a field the flexible one lacks"
           (Record ([ ("a", Num) ], rigid_row [ "a" ])) (Record ([ ("a", Num) ], row [ "a"; "z" ]))
           "duplicate field: z");
+  ]); ("failure paths", [
+    (* unify_at_path reports where in the two types a failure happened:
+       messages about a field's own signature need it (step 7b). *)
+    Alcotest.test_case "a clash deep in a result" `Quick (fun () ->
+      check_path (fn [ Num ] (List Num)) (fn [ Num ] (List String))
+        "clash: Num vs String" [ Duetto.Path.Result; Duetto.Path.Element ]);
+    Alcotest.test_case "a clash in a parameter" `Quick (fun () ->
+      check_path (fn [ Num; String ] Num) (fn [ Num; Num ] Num)
+        "clash: String vs Num" [ Duetto.Path.Parameter 1 ]);
+    Alcotest.test_case "a record failure is at the record" `Quick (fun () ->
+      check_path
+        (Record ([ ("a", Record ([ ("b", Num) ], Closed)) ], Closed))
+        (Record ([ ("a", Record ([ ("b", Num); ("c", Num) ], Closed)) ], Closed))
+        "extra field: c" [ Duetto.Path.Field "a" ]);
+    Alcotest.test_case "a failure at the root" `Quick (fun () ->
+      check_path Num String "clash: Num vs String" []);
+    Alcotest.test_case "unify reports the same failure without the path" `Quick (fun () ->
+      check_failure "without the path" (fn [ Num ] (List Num)) (fn [ Num ] (List String))
+        "clash: Num vs String");
   ]) ]

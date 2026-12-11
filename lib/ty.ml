@@ -88,7 +88,7 @@ and lvar = {
   label_id : int;
   (* The lower bound: labels that may flow here, each with where it first
      came from, in the order they arrived. *)
-  mutable lower : (string * Position.t) list;
+  mutable lower : (string * Diagnostic.label_origin) list;
   (* The upper bound is the intersection of these sets: the labels each
      case, or signature, handles, with what restricts it. No sets means
      any label. *)
@@ -116,7 +116,11 @@ let fresh_empty_origin_var ~level = Var { id = fresh_id (); level; link = None; 
 let fresh_row ~level ~lacks =
   Row_var { row_id = fresh_id (); row_level = level; lacks; row_link = None }
 
-let fresh_labels ?(lower = []) ?(upper = []) () =
+(* [lower] gives each label the position it comes from; [origins] gives
+   any other source, such as the specs that pass a label to a field being
+   checked. *)
+let fresh_labels ?(lower = []) ?(origins = []) ?(upper = []) () =
+  let lower = List.map (fun (l, at) -> (l, Diagnostic.At at)) lower @ origins in
   Labels { label_id = fresh_id (); lower; upper; label_link = None }
 
 let fresh_rigid ~name ~scope = Rigid { rigid_id = fresh_id (); rigid_name = name; rigid_scope = scope }
