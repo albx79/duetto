@@ -24,7 +24,10 @@ section 7.4:
 | 6a | Candidate signatures: paths, joins and completeness (`lib/extract.ml`) | done |
 | 6b | Extraction: matching, choice and generic diagnostics (`lib/extract.ml`) | done |
 | 6c | Dedicated extraction diagnostics (`lib/extract.ml`, `lib/diagnostic.ml`) | done |
-| 7 | Production checking and the pipeline | planned below |
+| 7a | `[Check]`: skolemizing copy, checking each field (`lib/path.ml`, `lib/infer.ml`) | done |
+| 7b | Checking messages: paths in unification failures, result handlers, label sources | planned below |
+| 7c | Re-typing specs against signatures (`lib/spec.ml`) | planned below |
+| 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | planned below |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
 
@@ -286,65 +289,118 @@ more specific messages, which fall into a few kinds:
 re-type every spec against all signatures, and run the whole pipeline on a
 file.
 
-### What the formal core asks for
+### What needs to happen
 
-- **`Γsig`** (7.1): `Γ₀`, plus every field's signature. `Infer` already
-  instantiates a field's signature at each use (fresh⁺).
-- **Locals** are inferred in `Γsig` (4.2), as `Infer.file` does now, with
-  the fields given.
-- **`[Check]`** (7.2): a field's body is inferred, then unified with its
-  signature copied with flipped polarity (fresh⁻), its generalization
-  variables made rigid (skolems), and its rows made rigid with their lacks
-  sets. Since every local is generalized, each check is independent, and
-  no escape check is needed (section 9.2). Label sets of locals are shared
-  by all checks (3.2).
-- **Re-typing specs** (7.4, step 4): every spec is typed again, with each
-  field use instantiating its signature. This catches specs that are
-  ill-typed as a whole (R14).
+1. **`Γsig`**: the signatures from extraction, by field. They are kept as
+   **candidates**, not bare `Scheme.t`, because messages need their
+   provenance: `origins` (which spec supplied each part) and `empty_lists`
+   (which `Never` came from defaulting).
+2. **Re-type every spec in `Γsig`** (7.4, step 4): `Spec.elaborate` in the
+   other field mode, where each field use instantiates its signature. This
+   catches R14.
+3. **Infer locals in `Γsig`**, as `Infer.file` already does.
+4. **Check each field** (`[Check]`, 7.2): infer the body, copy the field's
+   signature with flipped polarity (fresh⁻), its generalization variables
+   made rigid and its rows made rigid rows with their lacks sets, and unify.
+   Generalized locals make the checks independent, so they run in
+   declaration order. Label sets of locals stay shared, which is what
+   produces R18's action at a distance.
+5. **Warnings**: unreachable branches, once all checks are done.
+6. **`Check.file`** runs the whole pipeline and raises the first error, in
+   stage order.
 
 ### Design
 
-- **Skolemizing copy.** The `some` elaboration of 5c already copies a
-  `Scheme` type with rigid variables. `[Check]` uses the same hooks, with
-  negative polarity and the scope "the signature of `f`", so that a
-  failure reads "X stands for any type in the signature of `identity`"
-  (R5).
-- **Spec re-typing** is 5c's elaboration in the other field mode
-  (signatures instead of usages), so it needs no new code beyond the
-  switch.
-- **Messages for results.** A result label set gets, under fresh⁻, an
-  upper bound from the field's own signature. Its handler says "the result
-  of `cmp`", so that R6, R17 and R21 read "`cmp` returns `'gt`, which no
-  spec observes or handles". Likewise, an extra field at a closed result
-  reads "`mk` returns the field `name`, which no spec observes" (R22), and
-  a `Never` from empty-list defaulting (recorded in step 6) reads "`keep`
-  returns `Num` elements, but its specs only observed an empty list" (R20).
-- **The pipeline**: `Check.file : Core.file -> signatures * warnings`,
-  raising the first error. Its stages are the six steps at the top of this
-  file, minus running specs.
+- **`Path` moves to `lib/path.ml`.** Messages need path phrases ("the
+  result of field 'compare' of the result of 'mk'") inside
+  `Infer.instantiate` and `Unify`, but `Path` lived in `Extract`, which
+  depends on `Infer`. `Extract.Path` stays as an alias, so its tests are
+  unchanged.
+- **Unification failures carry a path.** `Unify.unify` threads the path of
+  the subterms it compares, as `Extract.Match` does, so a failure says
+  where in the two types it happened. R22 ("'mk' returns the field 'name'
+  at its result") and R20 need it; for R20, the failing path is compared
+  with the candidate's `empty_lists`, so the defaulted `Never` is found
+  exactly.
+- **Skolemizing copy.** `[Check]` uses `Infer.instantiate`'s hooks with
+  negative polarity and the scope "the signature of `f`". Skolems take the
+  names the signature prints (`X`, `Y`, `R`), so a message such as "X
+  stands for any type in the signature of 'identity'" (R5) matches the
+  printed signature.
+- **Result handlers.** Under fresh⁻, a label set at a positive position of
+  the signature gets an upper bound from the field's own signature. Its
+  handler names the field, the path, and the specs that supplied the set
+  (from `origins`), so that R6, R17 and R21 read "'same' returns 'false
+  (from 4:9), which no spec observes or handles at its result; spec 'P'
+  (1:30) observes only 'true".
+- **Label sources from a field's own signature.** At a negative position,
+  a label set gets a lower bound from the signature. Its source names the
+  field, the path and the specs, so that a non-exhaustive case reads "The
+  case at 3:5 does not handle 'c, which spec 'P' (1:30) passes to
+  parameter 1 of 'f'". Today a label's source is only a position.
+- **Spec names in messages** come from the candidates' `origins`, recorded
+  since 6a, so they are part of 7b rather than a later addition.
+
+### Messages (section 8.2, in substance)
+
+| Case | Message, roughly |
+| --- | --- |
+| R5 | "...has type Num, but X is expected: X stands for any type in the signature of 'identity'" |
+| R6, R17 | "'same' returns 'false (from 4:9), which no spec observes or handles at its result; spec 'P' (1:30) observes only 'true" |
+| R21 | the same, at "the result of field 'compare' of its result" |
+| R22 | "'mk' returns the field 'name' at its result, which no spec observes; spec 'P' (...) observes only 'compare'" |
+| R20 | "'keep' returns Num elements, but its specs only observed an empty list there (spec 'P' at ...); add a spec that observes a non-empty result" |
+| R18 | from shared label sets: the label's source in `g`, and the result of `f` |
+| R9, R12, R14, R19 | the existing inference messages, already right in substance |
 
 ### Sub-steps
 
 | Sub-step | Content | Tested by |
 | --- | --- | --- |
-| 7a | Skolemizing fresh⁻ copy, and `[Check]` for one field given its signature | A10-A15 implementations accepted; R5, R9, R12 rejected |
-| 7b | Result messages: unobserved labels and fields, empty-list `Never` | R6, R17, R20, R21, R22 with exact messages |
-| 7c | Re-typing specs against signatures | R14; R18 with fields, as in the table |
-| 7d | `Check.file`, the whole pipeline, and an entry point | every A case accepted with its signature; every R case rejected at its stage; `examples/invoice.duetto` checks, with the signatures in its comments |
+| 7a | `lib/path.ml`; the skolemizing fresh⁻ copy with printed names; `Infer.check_fields` (locals, then each field) | specs and implementations through lowering, elaboration and extraction: all A cases accepted, A10 via specs; R5, R9, R12, R19 rejected with existing messages |
+| 7b | Paths in `Unify` failures; result handlers and label sources from a field's own signature; spec names from `origins` | R6, R17, R18, R20, R21, R22 and an exhaustiveness case, with exact messages |
+| 7c | Re-typing specs (`Spec.elaborate ~mode`), with the warnings policy | R14; spec warnings come from re-typing |
+| 7d | `Check.file`, the `duetto-check` executable, end-to-end tests | every A case with its signature; every R case at its stage (elaboration, extraction, checking, re-check); `examples/invoice.duetto` checks, and its signatures match its comments |
 
-### Decisions to confirm before 7a
+### Step 7a: implemented
 
-1. **An entry point to run the checker on a file.** `bin/main.ml` is your
-   evaluator, so I would not touch it. Options: a second executable
-   (`bin/check.ml`, run as `dune exec duetto-check < file.duetto`) that
-   prints every signature and warning, or no executable until you want
-   one.
-2. **Where messages point.** Section 7.4, step 5, asks that a failing
-   field's message name the specs whose usages produced the conflicting
-   part of its signature. That needs extraction to record, for each part of
-   a signature, which spec supplied it. I would start with messages that
-   name the field and the position, and add the spec names once the basic
-   checks pass.
-3. **The invoice example as the final acceptance test.** Its comments
-   state the signatures that extraction should produce, so 7d would
-   compare them with the checker's output.
+- `Path` is now `lib/path.ml`; `Extract.Path` is an alias for it.
+- `Scheme.names` gives the names printing assigns to a signature's
+  variables. `Infer.skolems` makes the rigid variables a field is checked
+  with, under those names and the scope "the signature of 'f'".
+- `Infer.check ~signatures core` infers the locals in `Γsig`, then checks
+  every field in declaration order against its signature, copied with
+  flipped polarity and skolems. It returns the locals' types and the
+  unreachable-branch warnings.
+- **Checking is bidirectional for lambdas** (not in the original plan).
+  Inferring a field's body first and unifying at the end reports every
+  conflict at the whole body, with whole types. Instead, a lambda checked
+  against a function type with as many parameters takes its parameter
+  types from the signature, and its body is checked against the result,
+  recursively. The constraints are the same as in section 7.2, found in
+  another order, so R5 is now reported at `x` in `x + 1`. It also means a
+  `case` on a parameter sees the signature's labels from the start, which
+  7b builds on.
+- `test/test_check.ml` runs specs and implementations through lowering,
+  elaboration and extraction, then `Infer.check`: every A case of section
+  8.1 is accepted with its signature (A10 via specs), with recursion,
+  locals and computed fields; R5, R9, R12, R19 and two other failures are
+  rejected with exact messages. `examples/invoice.duetto` also checks in
+  full, with the signatures its comments state; 7d makes that a test.
+
+### Decisions confirmed for 7a
+
+1. **`Path` moves to `lib/path.ml`**, with `Extract.Path` as an alias.
+2. **Unification failures carry a path** within the types compared.
+3. **Labels from a field's own signature have descriptive sources**: the
+   field, the path, and the specs that supplied them.
+4. **Spec warnings come only from re-typing.** With signatures in place,
+   re-typing sees the real label sets of field results, so its
+   unreachable-branch warnings are the accurate ones.
+5. **A separate executable, `bin/check.ml`**, run as `dune exec
+   duetto-check < file.duetto`. It prints each signature as `name : type`,
+   then the warnings, or the first error with exit code 1. `bin/main.ml`,
+   the evaluator, is untouched.
+6. **The first error stops the pipeline**, as in every earlier stage.
+   Collecting several errors per file is a separate project.
+

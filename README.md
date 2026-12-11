@@ -112,6 +112,9 @@ The suites are in `test/`:
   label inclusion, `Never` and row constraints.
 - `test_extract.ml` checks candidate signatures, label and record joins,
   completeness, signature selection, extraction errors and provenance.
+- `test_check.ml` checks implementations against their extracted
+  signatures: the accepted cases of the formal core's section 8.1, and the
+  rejected ones of the checking stage.
 
 `dune test` prints each suite compactly, as a row of dots, one per test case
 (`ALCOTEST_COMPACT`, set in `test/dune`). To see every test case by name,

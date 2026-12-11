@@ -116,6 +116,27 @@ let print ~type_var ~row_var root =
   ty root;
   Buffer.contents buffer
 
+(* How often each row variable occurs: a row that occurs once is printed
+   "..", since nothing else refers to it. *)
+let row_occurrences schemes =
+  let occurrences = Hashtbl.create 8 in
+  let rec count = function
+    | Num | String | Never | Labels _ | Var _ -> ()
+    | List t -> count t
+    | Record (fields, row) ->
+        List.iter (fun (_, t) -> count t) fields;
+        (match row with
+         | Closed -> ()
+         | Row_var r ->
+             let n = Option.value ~default:0 (Hashtbl.find_opt occurrences r) in
+             Hashtbl.replace occurrences r (n + 1))
+    | Function (params, result) ->
+        List.iter count params;
+        count result
+  in
+  List.iter (fun s -> count s.body) schemes;
+  occurrences
+
 (* Prints signatures, so that they read like source (spec, section 12.5).
    A variable is written with "?" at its first occurrence, as in
    (?X) -> X. A row variable that occurs once is written "..", since
@@ -127,22 +148,7 @@ let print ~type_var ~row_var root =
    variable for which [type_name] or [row_name] gives a name is printed
    with that name and no "?": a rigid variable, as written in its spec. *)
 let to_strings ?(type_name = fun _ -> None) ?(row_name = fun _ -> None) schemes =
-  let row_occurrences = Hashtbl.create 8 in
-  let rec count = function
-    | Num | String | Never | Labels _ | Var _ -> ()
-    | List t -> count t
-    | Record (fields, row) ->
-        List.iter (fun (_, t) -> count t) fields;
-        (match row with
-         | Closed -> ()
-         | Row_var r ->
-             let n = Option.value ~default:0 (Hashtbl.find_opt row_occurrences r) in
-             Hashtbl.replace row_occurrences r (n + 1))
-    | Function (params, result) ->
-        List.iter count params;
-        count result
-  in
-  List.iter (fun s -> count s.body) schemes;
+  let row_occurrences = row_occurrences schemes in
   let type_names = Hashtbl.create 8 in
   let row_names = Hashtbl.create 8 in
   let name names make id =
@@ -168,3 +174,33 @@ let to_strings ?(type_name = fun _ -> None) ?(row_name = fun _ -> None) schemes 
     schemes
 
 let to_string scheme = List.hd (to_strings [ scheme ])
+
+(* The names that printing gives a signature's variables: "X" for a type
+   variable, and "R" for a row that occurs more than once, or None for one
+   printed "..". When a field is checked against its signature, its rigid
+   variables take these names, so that messages match the printed
+   signature. *)
+let names scheme =
+  let occurrences = row_occurrences [ scheme ] in
+  let types = ref [] and rows = ref [] in
+  let named = ref 0 in
+  ignore
+    (print scheme.body
+       ~type_var:(fun id ->
+         if not (List.mem_assoc id !types) then
+           types := !types @ [ (id, type_var_name (List.length !types)) ];
+         "")
+       ~row_var:(fun r ->
+         if not (List.mem_assoc r !rows) then begin
+           let name =
+             if Hashtbl.find occurrences r > 1 then begin
+               let n = row_var_name !named in
+               incr named;
+               Some n
+             end
+             else None
+           in
+           rows := !rows @ [ (r, name) ]
+         end;
+         ""));
+  (!types, !rows)

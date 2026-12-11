@@ -461,3 +461,76 @@ let file ?(fields = Hashtbl.create 8) (f : Core.file) =
   let env = infer_bindings start locals in
   let types = List.map (fun (b : Core.binding) -> (b.var, Int_map.find b.var.id env.vars)) locals in
   (types, unreachable_branches (List.rev !(start.cases)))
+
+(* The rigid variables a field's own signature is checked with: each
+   generalization variable becomes a rigid one, and each row variable a
+   rigid row with its lacks set (formal core, section 7.2). They take the
+   names the signature prints, so that messages match it. *)
+let skolems ~field (s : Scheme.t) =
+  let scope = Printf.sprintf "the signature of '%s'" field in
+  let type_names, row_names = Scheme.names s in
+  let types = Hashtbl.create 8 and rows = Hashtbl.create 8 in
+  let memo table key make =
+    match Hashtbl.find_opt table key with
+    | Some v -> v
+    | None ->
+        let v = make () in
+        Hashtbl.add table key v;
+        v
+  in
+  let type_var x = memo types x (fun () -> fresh_rigid ~name:(List.assoc x type_names) ~scope) in
+  let row_var r =
+    memo rows r (fun () ->
+        let lacks = Names.of_list (Option.value ~default:[] (List.assoc_opt r s.lacks)) in
+        fresh_rigid_row ?name:(List.assoc r row_names) ~lacks ~scope ())
+  in
+  (type_var, row_var)
+
+(* Checks [e] against [expected]. A lambda checked against a function type
+   with as many parameters takes the parameter types from it, and its body
+   is checked against the result, so that a conflict is reported where it
+   is, as in [x + 1] for a parameter of a generic type, not at the whole
+   lambda. Anything else is inferred, then unified. Both find the same
+   constraints (formal core, section 7.2), in a different order. *)
+let rec check_against env (e : Core.expr) expected =
+  match e.node, repr expected with
+  | Core.Lambda (params, body), Function (expected_params, result)
+    when List.length params = written_arity expected_params ->
+      let types = match params with [] -> [] | _ -> expected_params in
+      let vars =
+        List.fold_left2 (fun vars (p : Core.var) t -> Int_map.add p.id t vars) env.vars params types
+      in
+      check_against { env with vars } body result
+  | _ ->
+      let actual = infer env e in
+      unify_at e.loc ~expected ~actual
+
+(* Checks a file's production code against its fields' signatures (formal
+   core, section 7): the locals are inferred, then each field's body is
+   checked against its signature, copied with flipped polarity (fresh⁻) and
+   rigid variables ([Check]). Every local is generalized, so each check is
+   independent of the others, except for the label sets of locals, which
+   every check shares (section 3.2). Returns the locals' types, and the
+   warnings found once every check is done. *)
+let check ~signatures (f : Core.file) =
+  let locals = List.filter (fun (b : Core.binding) -> not b.is_field) f.bindings in
+  let start = { (empty_env ()) with fields = Signatures signatures } in
+  let env = infer_bindings start locals in
+  List.iter
+    (fun (b : Core.binding) ->
+      if b.is_field then begin
+        let s =
+          match Hashtbl.find_opt signatures b.var.id with
+          | Some s -> s
+          | None -> invalid_arg ("Infer.check: no signature for " ^ b.var.name)
+        in
+        let type_var, row_var = skolems ~field:b.var.name s in
+        let expected =
+          instantiate ~polarity:Negative ~type_var ~row_var ~origin:(position b.var.loc) ~name:b.var.name
+            env.level s
+        in
+        check_against env b.value expected
+      end)
+    f.bindings;
+  let types = List.map (fun (b : Core.binding) -> (b.var, Int_map.find b.var.id env.vars)) locals in
+  (types, unreachable_branches (List.rev !(start.cases)))
