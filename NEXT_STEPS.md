@@ -27,7 +27,7 @@ section 7.4:
 | 7a | `[Check]`: skolemizing copy, checking each field (`lib/path.ml`, `lib/infer.ml`) | done |
 | 7b | Checking messages: paths in unification failures, result handlers, label sources | done |
 | 7c | Re-typing specs against signatures (`lib/spec.ml`) | done |
-| 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | planned below |
+| 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | done |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
 
@@ -434,6 +434,30 @@ file.
   extraction and checking, as the pipeline will; R14 is rejected at the
   inner call, and two tests check that re-typing records no usages and
   finds the specs' warnings. The invoice example re-types cleanly.
+
+### Step 7d: implemented
+
+- `lib/check.ml`: `Check.file` runs the pipeline on a lowered file, in the
+  order at the top of this file, and returns every field's signature, in
+  declaration order, and the warnings: the specs' from re-typing, then
+  production code's. The first error is raised. `Check.source` also parses
+  and lowers, with lowering's warnings first.
+- `bin/check.ml`: `duetto-check`, run as `dune exec duetto-check --
+  file.duetto` or on standard input. It prints `name : type` for each
+  field, warnings on standard error, or the first error with exit code 1.
+- `test/test_check.ml` runs everything through `Check.source`: every A
+  case, and every R case at its stage (R4 and R15 at elaboration, R8, the
+  extraction cases, the checking cases, and R14 at re-checking).
+- **The examples are acceptance tests.** Every file under `examples/` must
+  check without warnings, and each comment of the form `#   name : type`,
+  with continuation lines indented further, must state exactly the
+  signature the checker prints. Making that hold showed that the comment on
+  `invoice` was wrong in two ways: signatures expand aliases (`[Item]`,
+  `Tier`), and a joined result lists its fields in the order its spec
+  observes them (`total` first). The comment now says so, and the example's
+  header tells the reader how to print every signature.
+
+**Step 7, and with it the formal core's type checker, is complete.**
 
 ### Decisions confirmed for 7a
 

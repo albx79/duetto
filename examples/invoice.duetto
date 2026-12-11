@@ -3,7 +3,9 @@
 # Production code has no type annotations. Each public field (`name: value`)
 # gets its type, its signature, from the specs that use it, so a spec is
 # both a test and the declaration of a type. Locals (`name = value`) are
-# private, and their types are inferred.
+# private, and their types are inferred. To see every signature:
+#
+#   dune exec duetto-check -- examples/invoice.duetto
 #
 # Numbers are exact rationals, so money needs no special type: 0.1 + 0.2
 # is exactly 0.3.
@@ -105,9 +107,10 @@ invoice: (items, tier) -> {
 
 # A property, checked on generated items and tiers. Because this spec
 # passes every tier, and observes every field of the result, it fixes the
-# signature:
-#   invoice : ([Item], Tier) -> { net: Num, discount: Num, vat: Num,
-#                                 delivery: Num, total: Num }
+# signature. Signatures expand aliases such as Item and Tier, and a result
+# has its fields in the order this spec observes them:
+#   invoice : ([{ name: String, price: Num, quantity: Num }], 'regular | 'member | 'staff)
+#             -> { total: Num, net: Num, discount: Num, vat: Num, delivery: Num }
 spec the total is what the customer pays {
   items = some([Item]),
   tier = some(Tier),

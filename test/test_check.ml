@@ -1,31 +1,15 @@
-(* Checking production code against extracted signatures (formal core,
-   section 7). Each source goes through lowering, spec elaboration and
-   extraction, then [Infer.check]. *)
+(* The type checker's whole pipeline (formal core, section 7.4): lowering,
+   spec elaboration, extraction, re-typing specs, and checking production
+   code, through [Check.source]. *)
 
 let test name f = Alcotest.test_case name `Quick f
 
 (* The fields' signatures, in declaration order, once every field checks. *)
 let check_source src =
-  let core = fst (Duetto.Lower.file (Duetto.Parse.parse (Lexing.from_string src))) in
-  let usages = fst (Duetto.Spec.file core) in
-  let candidates = Duetto.Extract.file core usages in
-  let signatures = Hashtbl.create 8 and provenance = Hashtbl.create 8 in
-  List.iter
-    (fun (c : Duetto.Extract.candidate) ->
-      Hashtbl.replace signatures c.usage.field.id c.scheme;
-      Hashtbl.replace provenance c.usage.field.id (Duetto.Extract.provenance c))
-    candidates;
-  (* Specs are re-typed against the signatures before fields are checked
-     (formal core, section 7.4). *)
-  ignore (Duetto.Spec.file ~signatures core);
-  ignore
-    (Duetto.Infer.check ~signatures
-       ~provenance:(fun id ->
-         Option.value ~default:Duetto.Infer.no_provenance (Hashtbl.find_opt provenance id))
-       core);
+  let result = Duetto.Check.source (Lexing.from_string src) in
   List.map
-    (fun (c : Duetto.Extract.candidate) -> (c.usage.field.name, Duetto.Scheme.to_string c.scheme))
-    candidates
+    (fun ((field : Duetto.Core.var), scheme) -> (field.name, Duetto.Scheme.to_string scheme))
+    result.signatures
 
 let accepts name src expected =
   test name (fun () ->
@@ -41,9 +25,130 @@ let rejects name src expected =
     | exception Duetto.Diagnostic.Error e ->
         Alcotest.(check string) "message" expected (Duetto.Diagnostic.string_of_error e))
 
+(* ---- Examples ---- *)
+
+let words s = String.split_on_char ' ' s |> List.filter (( <> ) "") |> String.concat " "
+
+let leading_spaces s =
+  let rec count i = if i < String.length s && s.[i] = ' ' then count (i + 1) else i in
+  count 0
+
+(* The text of a comment line, after its '#'. *)
+let comment line =
+  if String.length line > 0 && line.[0] = '#' then Some (String.sub line 1 (String.length line - 1))
+  else None
+
+(* A comment "#   name : type" states a field's signature, and lines
+   indented further continue it. Whitespace is not significant. *)
+let stated_signatures src =
+  let is_name s = s <> "" && String.for_all (fun c -> (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '_') s in
+  let signature text =
+    if leading_spaces text <> 3 then None
+    else
+      let text = String.trim text in
+      match String.index_opt text ':' with
+      | Some i when i > 1 && text.[i - 1] = ' ' ->
+          let name = String.sub text 0 (i - 1) in
+          if is_name name then Some (name, String.sub text (i + 1) (String.length text - i - 1)) else None
+      | _ -> None
+  in
+  let rec continuation acc = function
+    | line :: rest -> (
+        match comment line with
+        | Some text when leading_spaces text > 3 && String.trim text <> "" ->
+            continuation (acc ^ " " ^ String.trim text) rest
+        | _ -> (acc, line :: rest))
+    | [] -> (acc, [])
+  in
+  let rec go acc = function
+    | [] -> List.rev acc
+    | line :: rest -> (
+        match Option.bind (comment line) signature with
+        | Some (name, start) ->
+            let text, rest = continuation start rest in
+            go ((name, words text) :: acc) rest
+        | None -> go acc rest)
+  in
+  go [] (String.split_on_char '\n' src)
+
+(* An example must check without warnings, and every signature its
+   comments state must be the one the checker prints. *)
+let check_example path =
+  let ic = open_in_bin path in
+  let src = really_input_string ic (in_channel_length ic) in
+  close_in ic;
+  let lexbuf = Lexing.from_string src in
+  Lexing.set_filename lexbuf path;
+  match Duetto.Check.source lexbuf with
+  | exception Duetto.Diagnostic.Error e ->
+      Alcotest.failf "expected success\nactual error: %s" (Duetto.Diagnostic.string_of_error e)
+  | result ->
+      Alcotest.(check (list string)) "warnings" []
+        (List.map Duetto.Diagnostic.string_of_warning result.warnings);
+      let printed =
+        List.map
+          (fun ((field : Duetto.Core.var), scheme) -> (field.name, Duetto.Scheme.to_string scheme))
+          result.signatures
+      in
+      let stated = stated_signatures src in
+      if stated = [] then Alcotest.fail "the example states no signature";
+      List.iter
+        (fun (name, signature) ->
+          match List.assoc_opt name printed with
+          | Some actual -> Alcotest.(check string) ("the signature of " ^ name) signature (words actual)
+          | None -> Alcotest.failf "a comment states the signature of '%s', which is not a field" name)
+        stated
+
 let () =
-  Alcotest.run "check"
+  let examples, argv = Test_support.Fixture_args.arguments () in
+  let examples =
+    match examples with
+    | [] -> [ test "examples exist" (fun () -> Alcotest.fail "no example files were passed") ]
+    | paths -> List.map (fun path -> test path (fun () -> check_example path)) paths
+  in
+  Alcotest.run ~argv "check"
     [
+      ("examples", examples);
+      ( "earlier stages",
+        [
+          (* The cases of the formal core's section 8.2 that the pipeline
+             rejects before checking production code, each at its stage. The
+             fields' implementations are placeholders, since they are never
+             reached. *)
+          rejects "R4 (elaboration)" "spec R4 { x = some(?A), ensure x == 1 }"
+            "The expression at :1:37 has type Num, but A is expected: A stands for any type in this spec";
+          rejects "R15 (elaboration)" "spec R15 { x = some(?A), ensure x == 'a }"
+            "The expression at :1:38 has type 'a, but A is expected: A stands for any type in this spec";
+          rejects "R8 (no usage)" "helper: x -> x" "No spec uses 'helper', declared at :1:1";
+          rejects "R1 (extraction)" "f: x -> x, spec s { ensure f(1) == 1, ensure f(\"a\") == \"a\" }"
+            "The uses of parameter 1 of 'f' have different types: Num in spec 's' (:1:28) and String in spec 's' (:1:46), and none is generic; did you mean some(?A)?";
+          rejects "R2 (extraction)" "greet: p -> 0, spec s { ensure greet({ name: \"Ada\" }) == \"Hi\", ensure greet({ name: \"Ada\", age: 3 }) == \"Hi\" }"
+            "Spec 's' (:1:32) passes { name: String } and spec 's' (:1:71) passes { name: String, age: Num } to parameter 1 of 'greet'; records are exact, so neither fits the other";
+          rejects "R3 (extraction)" "rev: xs -> xs, spec P { xs = some([?A]), ensure rev(xs) == xs }, spec Q { ensure rev(1) == 1 }"
+            "Spec 'Q' (:1:82) uses 'rev' as (Num) -> Num, which does not fit ([?X]) -> [X] from spec 'P' (:1:49)";
+          rejects "R7 (extraction)" "f: x -> 0, spec P { ensure f(1) == 'foo }, spec Q { ensure case f(2) { 'a -> 1, 'b -> 2 } == 1 }"
+            "The case in spec 'Q' (:1:60) does not handle 'foo, which spec 'P' (:1:28) observes at the result of 'f'";
+          rejects "R10 (extraction)" "pick: (x, y) -> x, spec P { x = some(?A), ensure pick(x, x) == x }, spec Q { ensure pick(1, \"a\") == 1 }"
+            "Spec 'P' (:1:50) states that parameter 1 and parameter 2 of 'pick' have the same type, but spec 'Q' (:1:85) uses Num and String there";
+          rejects "R11 (extraction)" "const_: (x, y) -> x, spec P { x = some(?A), ensure const_(x, 1) == x }, spec Q { y = some(?B), ensure const_(1, y) == 1 }"
+            "Spec 'P' is generic in parameter 1 of 'const_' and spec 'Q' is generic in parameter 2 of 'const_'; neither use is more general than the other, so one spec must be generic in both";
+          rejects "R13 (extraction)" "f: x -> x, spec s { x = some(?A), y = f(x) }"
+            "The most general use of 'f', in spec 's' (:1:39), does not constrain its result; add an ensure that does";
+          rejects "R16 (extraction)" "reverse: xs -> xs, spec s { xs = some([Num]), ensure length(reverse(xs)) == length(xs) }"
+            "The most general use of 'reverse', in spec 's' (:1:61), does not constrain the elements of its result; add an ensure that does";
+          rejects "R23 (extraction)" "load_settings: p -> 0, spec P { ensure load_settings(\"p\").color == \"red\" }, spec Q { ensure load_settings(\"q\") == { theme: \"light\", size: 12 } }"
+            "Spec 'P' (:1:40) observes the field 'color' of the result of 'load_settings', but spec 'Q' (:1:93) observes the whole record, which has no 'color'";
+          rejects "R24 (extraction)" "f: x -> 0, spec P { ensure f(1) == { ok: 1 } }, spec Q { ensure f(0) == { err: \"zero\" } }"
+            "Specs observe different whole records at the result of 'f': { ok: Num } in spec 'P' (:1:28) and { err: String } in spec 'Q' (:1:65); a record has one set of fields";
+          rejects "R25 (extraction)" "load_settings: p -> 0, spec s { ensure load_settings(\"p\").size == 1, ensure load_settings(\"q\").size == \"big\" }"
+            "Spec 's' observes field 'size' of the result of 'load_settings' with different types: Num at :1:40 and String at :1:77";
+          rejects "R26 (extraction)" "f: x -> 0, spec P { ensure f('true) == 1 }, spec Q { ensure f('false) == 0 }"
+            "Spec 'P' passes 'true and spec 'Q' passes 'false to parameter 1 of 'f'; one spec must pass both, or use some('true | 'false)";
+          rejects "R27 (extraction)" "intdivmod: (a, b) -> 0, spec P { ensure intdivmod(7, 2).div == 3 }, spec Q { ensure intdivmod(7, 2).mod == 1 }"
+            "Spec 'P' observes the field 'div' and spec 'Q' observes the field 'mod' of the result of 'intdivmod'; one spec must observe both";
+          rejects "R28 (extraction)" "same: (a, b) -> a == b, spec P { ensure same(1, 1) == 'true }, spec Q { ensure same(1, 2) == 'false }"
+            "Spec 'P' observes 'true and spec 'Q' observes 'false at the result of 'same'; one spec must observe both";
+        ] );
       ( "accepted",
         [
           (* The accepted cases of the formal core's section 8.1, with

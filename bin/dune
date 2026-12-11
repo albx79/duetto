@@ -1,5 +1,12 @@
 (executable
  (public_name duetto)
  (name main)
+ (modules main)
  (libraries duetto)
  (preprocess (pps ppx_deriving.show)))
+
+(executable
+ (public_name duetto-check)
+ (name check)
+ (modules check)
+ (libraries duetto))

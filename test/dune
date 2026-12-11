@@ -56,10 +56,16 @@
  (modules test_usage)
  (libraries duetto alcotest))
 
+; The whole pipeline; every example must check, with the signatures its
+; comments state.
 (test
  (name test_check)
  (modules test_check)
- (libraries duetto alcotest))
+ (deps
+  (glob_files ../examples/*.duetto))
+ (action
+  (run %{test} --fixtures %{deps}))
+ (libraries duetto alcotest test_support))
 
 (test
  (name test_extract)

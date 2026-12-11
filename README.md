@@ -44,9 +44,10 @@ For a longer example, with specs and implementations side by side, see
 
 The parser is complete for the syntax in the design draft. The evaluator in
 `bin/main.ml` is a toy that runs a few literal expressions, and will be
-replaced. The type checker is in progress: lowering, expression inference,
-spec elaboration and signature extraction are implemented. Dedicated
-extraction diagnostics, spec re-checking and production checking remain;
+replaced. The type checker implements the formal core: it extracts every
+field's signature from the specs, re-checks the specs against the
+signatures, and checks the implementations, with `duetto-check` as its
+command. Running specs, and the language beyond the formal core, remain;
 see [`NEXT_STEPS.md`](NEXT_STEPS.md) and the roadmap below.
 
 ## Building and testing
@@ -76,10 +77,16 @@ Install [opam](https://opam.ocaml.org/doc/Install.html), then run the same
 ### Build, test and run
 
 ```sh
-dune build                        # build the library and the duetto executable
+dune build                        # build the library and the executables
 dune test                         # run all the tests
 dune exec duetto < file.duetto    # parse a file and run the toy evaluator
+dune exec duetto-check -- file.duetto   # type-check a file
 ```
+
+`duetto-check` prints the signature of each field, as `name : type`, and
+any warnings, or the first error, with exit code 1. It also reads standard
+input, as in `dune exec duetto-check < file.duetto`. Try it on
+[`examples/invoice.duetto`](examples/invoice.duetto).
 
 The OCaml tests use Alcotest, which is installed as a test-only dependency.
 Individual suites accept Alcotest commands such as `list` and `test`. For
@@ -112,9 +119,11 @@ The suites are in `test/`:
   label inclusion, `Never` and row constraints.
 - `test_extract.ml` checks candidate signatures, label and record joins,
   completeness, signature selection, extraction errors and provenance.
-- `test_check.ml` checks implementations against their extracted
-  signatures: the accepted cases of the formal core's section 8.1, and the
-  rejected ones of the checking stage.
+- `test_check.ml` runs the whole pipeline through `Check.source`: every
+  case of the formal core's section 8, accepted or rejected at its stage,
+  and every file under `examples/`, which must check without warnings and
+  whose `#   name : type` comments must state the signatures the checker
+  prints.
 
 `dune test` prints each suite compactly, as a row of dots, one per test case
 (`ALCOTEST_COMPACT`, set in `test/dune`). To see every test case by name,
@@ -138,9 +147,9 @@ it from a Windows folder rather than from inside WSL.
 
 ## Roadmap
 
-The type checker follows the formal core, in five steps. The formal core's
-test cases, accepted (A, U) and rejected (R), become test files along the
-way, so each step makes more of them pass.
+The type checker follows the formal core, in five steps, all now done. The
+formal core's test cases, accepted (A) and rejected (R), are test cases in
+`test/`, and pass.
 
 1. **Name resolution.** Link every name to its definition, report undefined
    and duplicate names, and expand type aliases.
@@ -154,3 +163,7 @@ way, so each step makes more of them pass.
    every other spec checked for inclusion (formal core, section 6).
 5. **Checking.** Check each implementation against its extracted signature,
    and re-check the specs (formal core, section 7).
+
+Next come the formal core's next extensions (its section 9.3): struct
+unions, whose cases U1 to U5 are already written down, and the
+initialization-order check; and running the specs.
