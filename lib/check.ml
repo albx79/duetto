@@ -1,11 +1,12 @@
-(* The type checker's pipeline (formal core, section 7.4), on a lowered
-   file:
+(* Initialization order (design draft, section 3.5), followed by the type
+   checker's pipeline (formal core, section 7.4), on a lowered file:
 
-   1. elaborate every spec into usage types (section 5);
-   2. every field must have a usage, and
-   3. extract a signature for every field (section 6);
-   4. re-type every spec against the signatures (section 7.4);
-   5. infer the locals and check every field against its signature
+   1. check initialization order, including nested scopes and specs;
+   2. elaborate every spec into usage types (section 5);
+   3. every field must have a usage, and
+   4. extract a signature for every field (section 6);
+   5. re-type every spec against the signatures (section 7.4);
+   6. infer the locals and check every field against its signature
       (sections 4.2 and 7.2).
 
    Running the specs is not part of it. The first error is raised as
@@ -19,6 +20,7 @@ type result = {
 }
 
 let file (core : Core.file) =
+  Init_order.file core;
   let usages, _ = Spec.file core in
   let candidates = Extract.file core usages in
   let signatures = Hashtbl.create 8 and provenance = Hashtbl.create 8 in

@@ -529,6 +529,11 @@ Fields of nested record literals, including fields of record values returned by 
 
 ### 7.4 Pipeline
 
+The reference checker parses and lowers the file, then checks initialization
+order (design draft, section 3.5), before the typing stages below. That
+check enforces the assumption of section 4.2 and remains outside these
+typing rules.
+
 1. **Elaborate every spec** (section 5), producing usage types. Ill-typed specs, including rigid-variable violations, are reported here.
 2. **Every field must have at least one usage.** A field no spec mentions has no signature: "no spec uses `f`."
 3. **Extract a signature for every field** (section 6). Conflicts are reported here.

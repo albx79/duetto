@@ -1,5 +1,5 @@
-(* duetto-check: type-checks a Duetto file, and prints the signature of
-   each field and any warnings, or the first error.
+(* duetto-check: checks initialization order and types in a Duetto file,
+   and prints each field's signature and any warnings, or the first error.
 
      dune exec duetto-check < file.duetto
      dune exec duetto-check -- file.duetto

@@ -1,15 +1,18 @@
 # Next steps: the type checker, then execution
 
-The type checker follows the pipeline of [`doc/FormalCore.md`](doc/FormalCore.md),
-section 7.4:
+After parsing and lowering, `Check.file` checks initialization order
+(design draft, section 3.5), then follows the typing pipeline of
+[`doc/FormalCore.md`](doc/FormalCore.md), section 7.4:
 
-1. Elaborate every spec into usage types (step 5).
-2. Every field must have at least one usage (step 6).
-3. Extract a signature for every field (step 6).
-4. Re-type every spec against the signatures (step 7).
-5. Infer locals and check fields against their signatures (step 7).
-6. Run specs (steps 8 to 10): check the initialization order, evaluate the
-   file, and run every spec on generated values.
+1. Check initialization order, including nested scopes and specs (step 8).
+2. Elaborate every spec into usage types (step 5).
+3. Every field must have at least one usage (step 6).
+4. Extract a signature for every field (step 6).
+5. Re-type every spec against the signatures (step 7).
+6. Infer locals and check fields against their signatures (step 7).
+
+Steps 9 and 10 will evaluate the checked file and run every spec on
+generated values.
 
 ## Status
 
@@ -29,7 +32,7 @@ section 7.4:
 | 7b | Checking messages: paths in unification failures, result handlers, label sources | done |
 | 7c | Re-typing specs against signatures (`lib/spec.ml`) | done |
 | 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | done |
-| 8 | The initialization-order check (`lib/init_order.ml`) | 8a-8b done; 8c planned below |
+| 8 | The initialization-order check (`lib/init_order.ml`) | done |
 | 9 | The evaluator, with function identity (`lib/eval.ml`) | planned below |
 | 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | planned below |
 
@@ -510,7 +513,7 @@ supports them.
 
 ---
 
-## Step 8: the initialization-order check (design draft, section 3.5)
+## Step 8: the initialization-order check (design draft, section 3.5) — done
 
 **The rule:** for each computed binding `b`, collect the lambda bindings
 reachable from its initializer, transitively. Every computed binding those
@@ -554,8 +557,8 @@ needs it to terminate (design draft, section 5.1).
   unavailable binding, the initializer or ensure, and the reference
   chain. Value mentions are described as mentions, not definite calls.
 - `Init_order.file : Core.file -> unit`, run by `Check.file` before spec
-  elaboration once the complete check is integrated in 8c. Lowering's
-  scope errors still come first; initialization errors precede typing.
+  elaboration. Lowering's scope errors still come first; initialization
+  errors precede typing.
 
 ### Sub-steps
 
@@ -565,7 +568,7 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 | --- | --- | --- |
 | 8a (done) | File binding index, conservative references, top-level initialization checks and chain diagnostics; no pipeline integration | section 3.5's examples adapted to file level, early and safe calls, recursion, fields, value mentions, shadowing and deterministic chains |
 | 8b (done) | Nested scope and containing-entry tracking, lambda execution boundaries, spec locals and `some`, ensures and block results | nested early reads and safe variants; lambda-local initialization; spec entry order and the fully initialized file |
-| 8c | `Check.file` integration, pipeline documentation and acceptance checks | error precedence, existing signatures and warnings, and the invoice example |
+| 8c (done) | `Check.file` integration, pipeline documentation and acceptance checks | error precedence, existing signatures and warnings, and the invoice example |
 
 ### Step 8a: implemented
 
@@ -588,7 +591,7 @@ Each sub-step is implemented, tested and reviewed before the next starts.
   self and mutual recursion, fields, higher-order mentions, conservative
   traversal, shadowing, chain selection and positions with a filename.
 - At this stage the pass covered file initialization only; 8b extends it
-  to nested scopes and specs. `Check.file` remains unchanged until 8c.
+  to nested scopes and specs, and 8c integrates it into `Check.file`.
 
 ### Step 8b: implemented
 
@@ -614,8 +617,33 @@ Each sub-step is implemented, tested and reviewed before the next starts.
   captures across lambda boundaries, recursive invocations, returned
   closures, spec entry order and file readiness. `dune test` and
   `dune build` pass.
-- The complete pass is available as `Init_order.file`; pipeline integration
-  and its error-precedence acceptance tests remain for 8c.
+- The complete pass is available as `Init_order.file`; 8c integrates it
+  into the pipeline and adds error-precedence acceptance tests.
+
+### Step 8c: implemented
+
+- `Check.file` calls `Init_order.file` before spec elaboration. Both the
+  lowered-core entry point and `Check.source` now enforce initialization
+  order, and `duetto-check` reports its diagnostics through the existing
+  error handler. Parsing and lowering errors still take precedence.
+- `test/test_check.ml` adds 14 integration tests: initialization errors
+  precede elaboration, missing usages, extraction conflicts, re-typing,
+  local inference and implementation checking; nested and spec errors
+  retain their chains; valid files retain their signatures. A combined
+  warning case verifies that lowering, spec and implementation warnings
+  are reported once, in that order.
+- The existing example acceptance test now includes initialization order:
+  `examples/invoice.duetto` checks without warnings, and all its stated
+  signatures still match. The pipeline diagram, README and pipeline
+  descriptions now show initialization before typing.
+- `dune test` and `dune build` pass. CLI smoke checks confirm initialization
+  errors exit with code 1, keep signatures off standard output, and retain
+  filenames or `<stdin>` in diagnostics. The invoice produces the same
+  signatures without warnings from a file and standard input; a warning
+  case retains its standard-error output and successful exit status.
+
+**Step 8 is complete.** The next steps are the core evaluator (9) and
+running specs (10).
 
 ### Tests
 

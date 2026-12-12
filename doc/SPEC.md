@@ -977,6 +977,10 @@ Three other rules were considered. Joining shapes across specs only at positive 
 
 ### 12.5 Checking pipeline
 
+Resolve names, expand type aliases and check initialization order (section
+3.5) before the stages below. A scope or initialization error is reported
+before spec elaboration or type checking.
+
 1. Collect and elaborate all spec entries.
 2. Extract the signatures of fields.
 3. Re-type every spec against the extracted signatures. This is the soundness step: each use of a field may be compatible with its signature on its own while a spec that combines several uses is ill-typed.

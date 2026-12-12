@@ -5,7 +5,7 @@
    records the entry being initialized in every enclosing eager scope.
    Lambda bodies start a fresh context: their outer dependencies are
    checked at the lambda's uses. Specs start after file initialization.
-   This pass is not in Check.file until 8c.
+   Check.file runs this pass before elaborating specs.
 
    The binding index and direct references are built separately from
    validation. Neither the core nor inference's constraint graphs are

@@ -44,11 +44,12 @@ For a longer example, with specs and implementations side by side, see
 
 The parser is complete for the syntax in the design draft. The evaluator in
 `bin/main.ml` is a toy that runs a few literal expressions, and will be
-replaced. The type checker implements the formal core: it extracts every
-field's signature from the specs, re-checks the specs against the
-signatures, and checks the implementations, with `duetto-check` as its
-command. Running specs, and the language beyond the formal core, remain;
-see [`NEXT_STEPS.md`](NEXT_STEPS.md) and the roadmap below.
+replaced. The checker validates initialization order, then implements the
+formal core's typing rules: it extracts every field's signature from the
+specs, re-checks the specs against the signatures, and checks the
+implementations, with `duetto-check` as its command. Running specs, and the
+language beyond the formal core, remain; see [`NEXT_STEPS.md`](NEXT_STEPS.md)
+and the roadmap below.
 
 ## Building and testing
 
@@ -83,9 +84,10 @@ dune exec duetto < file.duetto    # parse a file and run the toy evaluator
 dune exec duetto-check -- file.duetto   # type-check a file
 ```
 
-`duetto-check` prints the signature of each field, as `name : type`, and
-any warnings, or the first error, with exit code 1. It also reads standard
-input, as in `dune exec duetto-check < file.duetto`. Try it on
+`duetto-check` checks initialization order before elaborating specs or
+checking types. It prints the signature of each field, as `name : type`,
+and any warnings, or the first error, with exit code 1. It also reads
+standard input, as in `dune exec duetto-check < file.duetto`. Try it on
 [`examples/invoice.duetto`](examples/invoice.duetto).
 
 The OCaml tests use Alcotest, which is installed as a test-only dependency.
@@ -110,6 +112,8 @@ The suites are in `test/`:
 - `test_unify.ml` checks unification: types, records and rows, label sets,
   and rigid variables.
 - `test_infer.ml` checks type inference for expressions and structs.
+- `test_init_order.ml` checks initialization order in files, nested structs
+  and specs, including lambda execution boundaries and dependency chains.
 - `test_usage.ml` checks usage types: freezing, defaulting empty lists to
   `Never`, and printing in the formal core's notation.
 - `test_spec.ml` checks spec elaboration against the usage column of the
@@ -121,7 +125,8 @@ The suites are in `test/`:
   completeness, signature selection, extraction errors and provenance.
 - `test_check.ml` runs the whole pipeline through `Check.source`: every
   case of the formal core's section 8, accepted or rejected at its stage,
-  and every file under `examples/`, which must check without warnings and
+  initialization errors and their precedence, warning order, and every
+  file under `examples/`, which must check without warnings and
   whose `#   name : type` comments must state the signatures the checker
   prints.
 
@@ -164,6 +169,7 @@ formal core's test cases, accepted (A) and rejected (R), are test cases in
 5. **Checking.** Check each implementation against its extracted signature,
    and re-check the specs (formal core, section 7).
 
-Next come the formal core's next extensions (its section 9.3): struct
-unions, whose cases U1 to U5 are already written down, and the
-initialization-order check; and running the specs.
+The initialization-order check is also complete and runs before typing.
+Next come evaluation and running specs over the formal core. Later language
+extensions include struct unions (formal core, section 9.3), whose cases
+U1 to U5 are already written down.

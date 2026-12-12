@@ -1,6 +1,6 @@
-(* The type checker's whole pipeline (formal core, section 7.4): lowering,
-   spec elaboration, extraction, re-typing specs, and checking production
-   code, through [Check.source]. *)
+(* The whole pipeline through [Check.source]: lowering, initialization
+   order (design draft, section 3.5), then spec elaboration, extraction,
+   re-typing specs and checking production (formal core, section 7.4). *)
 
 let test name f = Alcotest.test_case name `Quick f
 
@@ -109,6 +109,69 @@ let () =
   Alcotest.run ~argv "check"
     [
       ("examples", examples);
+      ( "initialization order",
+        [
+          rejects "lowering errors precede initialization errors"
+            "read = () -> late,\nearly = read(),\nlate = 1,\nbad = missing"
+            "Unknown name 'missing' at :4:7";
+          rejects "initialization precedes spec elaboration"
+            "read = () -> late,\nearly = read(),\nlate = 1,\nspec invalid { ensure 1 }"
+            "'late' at :3:1 is used before it is initialized:\n  early calls read, read reads late";
+          rejects "initialization precedes missing-usage errors"
+            "f = n -> c,\na: f(1),\nc: 2"
+            "'c' at :3:1 is used before it is initialized:\n  a calls f, f reads c";
+          rejects "initialization precedes extraction conflicts"
+            "read = () -> late,\nearly = read(),\nlate = 1,\nf: x -> x, spec s { ensure f(1) == 1, ensure f(\"a\") == \"a\" }"
+            "'late' at :3:1 is used before it is initialized:\n  early calls read, read reads late";
+          rejects "initialization precedes spec re-typing"
+            "read = () -> late,\nearly = read(),\nlate = 1,\nf: x -> \"one\", g: x -> 4, spec P { ensure f(1) == \"one\" }, spec Q { ensure g(2) == 4 }, spec R { ensure g(f(1)) == 4 }"
+            "'late' at :3:1 is used before it is initialized:\n  early calls read, read reads late";
+          rejects "initialization precedes local inference"
+            "read = () -> late,\nearly = read(),\nlate = 1,\nbad = 1 + \"s\""
+            "'late' at :3:1 is used before it is initialized:\n  early calls read, read reads late";
+          rejects "initialization precedes implementation checking"
+            "read = () -> late,\nearly = read(),\nlate = 1,\nf: x -> \"s\", spec s { ensure f(1) == 1 }"
+            "'late' at :3:1 is used before it is initialized:\n  early calls read, read reads late";
+          rejects "nested initialization reaches the pipeline"
+            "result = {\n  f = x -> g(x),\n  f_res = f(1),\n  g = x -> x * f_res,\n  <<f_res\n}"
+            "'f_res' at :3:3 is used before it is initialized:\n  f_res calls f, f calls g, g reads f_res";
+          rejects "ensure order reaches the pipeline"
+            "spec s {\n  f = () -> x,\n  ensure f() == 1,\n  x = some(Num)\n}"
+            "'x' at :4:3 is used before it is initialized:\n  ensure at :3:3 calls f, f reads x";
+          test "Check.file checks initialization without Check.source" (fun () ->
+            let core, _ =
+              Duetto.Lower.file
+                (Duetto.Parse.parse (Lexing.from_string "f = () -> c,\na = f(),\nc = 1"))
+            in
+            match Duetto.Check.file core with
+            | _ -> Alcotest.fail "expected initialization error"
+            | exception Duetto.Diagnostic.Error (Duetto.Diagnostic.Initialization_order _ as e) ->
+                Alcotest.(check string) "message"
+                  "'c' at :3:1 is used before it is initialized:\n  a calls f, f reads c"
+                  (Duetto.Diagnostic.string_of_error e)
+            | exception Duetto.Diagnostic.Error e ->
+                Alcotest.failf "unexpected error: %s" (Duetto.Diagnostic.string_of_error e));
+          accepts "initialized captures preserve computed-field signatures"
+            "read = () -> c, c = 1, answer: read(), spec s { ensure answer == 1 }"
+            [ ("answer", "Num") ];
+          accepts "a lambda's later capture is ready when specs call it"
+            "spec s { ensure answer() == 1 }, answer: () -> { value = read(), <<value }, read = () -> c, c = 1"
+            [ ("answer", "() -> Num") ];
+          accepts "spec calls after some preserve signatures"
+            "identity: n -> n, spec s { f = () -> x, x = some(Num), ensure identity(f()) == x }"
+            [ ("identity", "(Num) -> Num") ];
+          test "warnings remain ordered and are reported once" (fun () ->
+            let result =
+              Duetto.Check.source
+                (Lexing.from_string
+                   "Bool = 'a | 'a,\nspec s {\n  x = 'a,\n  unused = case x { 'a -> 1, 'b -> 2 },\n  ensure answer() == 1\n},\nanswer: () -> case 'a { 'a -> 1, 'c -> 2 }")
+            in
+            Alcotest.(check (list string)) "warnings"
+              [ "The union at :1:8 contains 'a more than once";
+                "The case at :4:12 has a branch for 'b, which never reaches it";
+                "The case at :7:15 has a branch for 'c, which never reaches it" ]
+              (List.map Duetto.Diagnostic.string_of_warning result.warnings));
+        ] );
       ( "earlier stages",
         [
           (* The cases of the formal core's section 8.2 that the pipeline
