@@ -88,8 +88,9 @@ type extraction_conflict =
       general_type : string;
     }
 
-(* Initialization-order witnesses. Endpoints name declarations, while
-   [at] is the position of the reference between them. *)
+(* Initialization-order witnesses. A chain starts at a binding, ensure
+   or block result, then follows declarations. [at] is the position of
+   each reference. *)
 type initialization_binding = {
   name : string;
   position : position;
@@ -97,8 +98,13 @@ type initialization_binding = {
 
 type initialization_action = Calls | Mentions | Reads
 
+type initialization_site =
+  | Binding of initialization_binding
+  | Ensure_at of position
+  | Result_at of position
+
 type initialization_step = {
-  source : initialization_binding;
+  source : initialization_site;
   target : initialization_binding;
   action : initialization_action;
   at : position;
@@ -241,7 +247,7 @@ type error =
   (* Initialization order (lib/init_order.ml). *)
   | Initialization_order of {
       binding : initialization_binding;
-      initializing : initialization_binding;
+      initializing : initialization_site;
       chain : initialization_step list;
     }
 
@@ -552,9 +558,28 @@ let string_of_error = function
         name (string_of_position position)
 
   | Initialization_order { binding; chain; _ } ->
+      let declarations =
+        List.concat_map
+          (fun { source; target; _ } ->
+            match source with Binding b -> [ b; target ] | Ensure_at _ | Result_at _ -> [ target ])
+          chain
+      in
+      let name binding =
+        if List.exists
+             (fun other -> other.name = binding.name && other.position <> binding.position)
+             declarations
+        then Printf.sprintf "%s at %s" binding.name (string_of_position binding.position)
+        else binding.name
+      in
       let step { source; target; action; _ } =
+        let source =
+          match source with
+          | Binding b -> name b
+          | Ensure_at position -> "ensure at " ^ string_of_position position
+          | Result_at position -> "block result at " ^ string_of_position position
+        in
         let verb = match action with Calls -> "calls" | Mentions -> "mentions" | Reads -> "reads" in
-        Printf.sprintf "%s %s %s" source.name verb target.name
+        Printf.sprintf "%s %s %s" source verb (name target)
       in
       Printf.sprintf "'%s' at %s is used before it is initialized:\n  %s"
         binding.name (string_of_position binding.position)

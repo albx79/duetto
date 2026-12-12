@@ -29,7 +29,7 @@ section 7.4:
 | 7b | Checking messages: paths in unification failures, result handlers, label sources | done |
 | 7c | Re-typing specs against signatures (`lib/spec.ml`) | done |
 | 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | done |
-| 8 | The initialization-order check (`lib/init_order.ml`) | 8a done; 8b-8c planned below |
+| 8 | The initialization-order check (`lib/init_order.ml`) | 8a-8b done; 8c planned below |
 | 9 | The evaluator, with function identity (`lib/eval.ml`) | planned below |
 | 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | planned below |
 
@@ -564,7 +564,7 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 | Sub-step | Content | Tested by |
 | --- | --- | --- |
 | 8a (done) | File binding index, conservative references, top-level initialization checks and chain diagnostics; no pipeline integration | section 3.5's examples adapted to file level, early and safe calls, recursion, fields, value mentions, shadowing and deterministic chains |
-| 8b | Nested scope and containing-entry tracking, lambda execution boundaries, spec locals and `some`, ensures and block results | nested early reads and safe variants; lambda-local initialization; spec entry order and the fully initialized file |
+| 8b (done) | Nested scope and containing-entry tracking, lambda execution boundaries, spec locals and `some`, ensures and block results | nested early reads and safe variants; lambda-local initialization; spec entry order and the fully initialized file |
 | 8c | `Check.file` integration, pipeline documentation and acceptance checks | error precedence, existing signatures and warnings, and the invoice example |
 
 ### Step 8a: implemented
@@ -587,9 +587,35 @@ Each sub-step is implemented, tested and reviewed before the next starts.
   the section 3.5 examples at file level, safe and early calls, aliases,
   self and mutual recursion, fields, higher-order mentions, conservative
   traversal, shadowing, chain selection and positions with a filename.
-- **The pass is partial and not yet integrated.** Nested expressions
-  contribute file references, but their own initialization order and all
-  spec bodies are left to 8b. `Check.file` remains unchanged until 8c.
+- At this stage the pass covered file initialization only; 8b extends it
+  to nested scopes and specs. `Check.file` remains unchanged until 8c.
+
+### Step 8b: implemented
+
+- The analysis now indexes bindings in every struct and spec, including
+  `some` bindings. Evaluation sites are computed initializers, ensures,
+  and block results. Each site retains the current entry of its own scope
+  and of every enclosing eager scope, so a captured read is compared with
+  the containing entry in the binding's own scope.
+- Entering any lambda body starts a fresh execution context. Its external
+  dependencies are checked at its uses, while initialization within the
+  body is checked separately, even for an unused lambda. References exclude
+  parameters and declarations inside the summarized expression: a call does
+  not require its own locals to exist beforehand, including on recursion.
+- Spec contexts begin after file initialization. Spec locals and `some`
+  values remain source-ordered, and each ensure is checked at its entry;
+  calls from specs can read all initialized file fields and their captures.
+- Diagnostic sources distinguish bindings, ensures and block results.
+  Ensures and results carry their source positions, and any same-named
+  declarations in a chain are disambiguated by position. The reference
+  chain remains deterministic and distinguishes calls, mentions and reads.
+- The focused suite now has 89 tests (54 added in 8b), covering nested
+  fields and blocks, scopes under every expression form, safe and early
+  captures across lambda boundaries, recursive invocations, returned
+  closures, spec entry order and file readiness. `dune test` and
+  `dune build` pass.
+- The complete pass is available as `Init_order.file`; pipeline integration
+  and its error-precedence acceptance tests remain for 8c.
 
 ### Tests
 
