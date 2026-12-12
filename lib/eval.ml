@@ -1,6 +1,6 @@
-(* Preparation for interpreting a checked core file. Runtime values and
-   execution follow in step 9b; this pass computes function identity
-   without evaluating bindings or reading their eventual values. *)
+(* An interpreter over checked core files. Preparation computes function
+   identity without reading runtime values. Scope initialization shares
+   slots with closures and fills computed bindings in source order. *)
 
 module Captures = struct
   module Sites = Map.Make (struct
@@ -57,3 +57,194 @@ type program = {
    file initializer runs specs; the runner reuses this metadata per case. *)
 let prepare core =
   { core; captures = Captures.analyze (Dependency.analyze core) }
+
+module Vars = Map.Make (Int)
+module Fields = Map.Make (String)
+
+(* The runner supplies namespaces and members for abstract generated
+   values. Production code has no operation to inspect their contents. *)
+type opaque = { namespace : int; member : int }
+
+type value =
+  | Num of Num.t
+  | String of string
+  | Label of string
+  | List of value list
+  | Record of value Fields.t
+  | Closure of closure
+  | Builtin of Builtins.t
+  | Opaque of opaque
+
+and closure = {
+  (* Retain the originating program for nested lambda preparation, even
+     when a caller passes this function into another program. *)
+  program : program;
+  params : Core.var list;
+  body : Core.expr;
+  env : environment;
+  site : Position.t;
+  (* In prepared id order. These slots may still be uninitialized when
+     the closure is installed; equality will read through this list later. *)
+  captures : slot list;
+}
+
+and environment = slot Vars.t
+
+and slot = {
+  var : Core.var;
+  mutable contents : value option;
+}
+
+let invariant fmt =
+  Printf.ksprintf (fun message -> invalid_arg ("Eval: " ^ message)) fmt
+
+let binding_description (var : Core.var) =
+  Printf.sprintf "'%s' at %s" (Core.var_to_string var) (Position.to_string var.loc.start_pos)
+
+module Env = struct
+  type t = environment
+
+  let empty : t = Vars.empty
+
+  (* Persistent maps preserve the enclosing environment. Only these new
+     slots will be initialized; an existing binding is never overwritten. *)
+  let allocate env vars =
+    List.fold_left
+      (fun env (var : Core.var) ->
+        if Vars.mem var.id env then
+          invariant "binding %s is already allocated" (binding_description var);
+        Vars.add var.id { var; contents = None } env)
+      env vars
+
+  let slot env (var : Core.var) =
+    match Vars.find_opt var.id env with
+    | Some slot -> slot
+    | None -> invariant "binding %s is not allocated" (binding_description var)
+
+  let read slot =
+    match slot.contents with
+    | Some value -> value
+    | None -> invariant "binding %s is read before initialization" (binding_description slot.var)
+
+  let find env var = read (slot env var)
+
+  let initialize env var value =
+    let slot = slot env var in
+    match slot.contents with
+    | None -> slot.contents <- Some value
+    | Some _ -> invariant "binding %s is already initialized" (binding_description var)
+end
+
+let unit = Record Fields.empty
+
+let field value name =
+  match value with
+  | Record fields ->
+      (match Fields.find_opt name fields with
+       | Some value -> value
+       | None -> invariant "record has no field '%s'" name)
+  | _ -> invariant "projection of '%s' from a non-record" name
+
+let make_closure (program : program) env (lambda : Core.expr) =
+  match lambda.node with
+  | Core.Lambda (params, body) ->
+      let site = lambda.loc.start_pos in
+      let captures = List.map (Env.slot env) (Captures.find program.captures site) in
+      Closure { program; params; body; env; site; captures }
+  | _ -> invariant "closure creation needs a lambda"
+
+(* Allocation and lambda installation are available separately for step
+   10: a spec also allocates some bindings, and runs ensures between its
+   computed entries. Neither operation reads captured values. *)
+let install_lambdas program env bindings =
+  List.iter
+    (fun (binding : Core.binding) ->
+      match binding.value.node with
+      | Core.Lambda _ -> Env.initialize env binding.var (make_closure program env binding.value)
+      | _ -> ())
+    bindings
+
+let enter_scope program outer bindings =
+  let env = Env.allocate outer (List.map (fun (binding : Core.binding) -> binding.var) bindings) in
+  install_lambdas program env bindings;
+  env
+
+let exports env bindings =
+  Record
+    (List.fold_left
+       (fun fields (binding : Core.binding) ->
+         if binding.is_field then Fields.add binding.var.name (Env.find env binding.var) fields
+         else fields)
+       Fields.empty bindings)
+
+(* The remaining operations are added in 9c and 9d. Make incomplete
+   execution explicit while the evaluator is implemented in sub-steps. *)
+exception Not_implemented of string
+
+let rec expr program env (e : Core.expr) =
+  match e.node with
+  | Core.Num n -> Num (Num.of_string n)
+  | Core.String s -> String s
+  | Core.Label label -> Label label
+  | Core.Var var | Core.Field var -> Env.find env var
+  | Core.Builtin builtin -> Builtin builtin
+  | Core.List items -> List (exprs program env items)
+  | Core.Proj (receiver, name) -> field (expr program env receiver) name
+  | Core.Lambda _ -> make_closure program env e
+  | Core.Apply (callee, args) ->
+      let callee = expr program env callee in
+      let args = exprs program env args in
+      apply callee args
+  | Core.Struct { bindings; result } ->
+      let env = initialize_bindings program env bindings in
+      (match result with
+       | Some result -> expr program env result
+       | None -> exports env bindings)
+  | Core.Case _ -> raise (Not_implemented "label case (step 9c)")
+  | Core.Eq _ -> raise (Not_implemented "equality (step 9d)")
+
+and exprs program env = function
+  | [] -> []
+  | item :: rest ->
+      let value = expr program env item in
+      value :: exprs program env rest
+
+and apply callee args =
+  (* No arguments means one {} argument, including when a unary function
+     is called as f(). A syntactic () lambda accepts and ignores {}. *)
+  let args = match args with [] -> [ unit ] | _ -> args in
+  match callee with
+  | Closure closure ->
+      let env =
+        match closure.params, args with
+        | [], [ Record fields ] when Fields.is_empty fields -> closure.env
+        | (_ :: _ as params), args when List.length params = List.length args ->
+            let env = Env.allocate closure.env params in
+            List.iter2 (Env.initialize env) params args;
+            env
+        | _ -> invariant "arguments do not match the lambda at %s" (Position.to_string closure.site)
+      in
+      expr closure.program env closure.body
+  | Builtin _ -> raise (Not_implemented "primitive application (step 9c)")
+  | _ -> invariant "application of a non-function"
+
+and initialize_binding program env (binding : Core.binding) =
+  match binding.value.node with
+  | Core.Lambda _ -> () (* Already installed on entering the scope. *)
+  | _ ->
+      let value = expr program env binding.value in
+      Env.initialize env binding.var value
+
+and initialize_bindings program outer bindings =
+  let env = enter_scope program outer bindings in
+  List.iter (initialize_binding program env) bindings;
+  env
+
+type instance = {
+  env : environment;
+  exports : value;
+}
+
+let file program =
+  let env = initialize_bindings program Env.empty program.core.bindings in
+  { env; exports = exports env program.core.bindings }

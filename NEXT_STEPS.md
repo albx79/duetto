@@ -33,7 +33,7 @@ generated values.
 | 7c | Re-typing specs against signatures (`lib/spec.ml`) | done |
 | 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | done |
 | 8 | The initialization-order check (`lib/init_order.ml`) | done |
-| 9 | Shared dependency analysis and the evaluator, with function identity (`lib/dependency.ml`, `lib/eval.ml`) | 9a done; 9b-9d planned below |
+| 9 | Shared dependency analysis and the evaluator, with function identity (`lib/dependency.ml`, `lib/eval.ml`) | 9a-9b done; 9c-9d planned below |
 | 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | planned below |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
@@ -771,7 +771,7 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 | Sub-step | Content | Tested by |
 | --- | --- | --- |
 | 9a (done) | Extract `Dependency`, refactor `Init_order` to consume it, and implement capture metadata in `Eval.Captures` | existing step 8 and pipeline tests; direct and transitive captures, self and mutual recursion, unrelated siblings, file fields, shadowing, anonymous and nested lambdas, and spec lambdas |
-| 9b | Values, lexical environments, fresh slots, closure creation and struct initialization | hoisting, later computed captures, source order, fields versus private locals, blocks, escaping closures and independent invocations |
+| 9b (done) | Values, lexical environments, fresh slots, closure creation and struct initialization | hoisting, later computed captures, source order, fields versus private locals, blocks, escaping closures and independent invocations |
 | 9c | Expression evaluation, application and every primitive | primitive dispatch and application, string concatenation, unit calls, higher-order calls, list order, empty lists, selected case branches and terminating recursion |
 | 9d | Structural and function equality, runtime diagnostics and integration | section 5.1 examples, distinct lambda sites, equality through lists and records, record field order and hidden fields, primitive and opaque value identity, stack exhaustion, and checked invoice field calls |
 
@@ -792,7 +792,7 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 - `Eval.prepare` retains the core and its prepared capture metadata.
   `Eval.Captures.find` retrieves a lambda's captures by site. Preparation
   reads no runtime values, executes no specs and leaves the core unchanged.
-  Runtime values and execution remain for 9b onwards.
+  Step 9b adds runtime values and scope execution.
 - `test/test_eval.ml` adds 49 focused tests for direct and transitive
   captures, cycles, unrelated siblings, file and nested fields, lexical
   boundaries, computed aliases, shadowing by resolved id, discovery under
@@ -801,6 +801,45 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 - `dune test` and `dune build` pass. All 89 initialization tests and the
   existing pipeline tests pass with their original expected diagnostics,
   witness chains, error precedence, signatures and warnings.
+
+### Step 9b: implemented
+
+- `Eval.value` represents numbers, strings, labels, lists, records,
+  closures, primitive functions and opaque values with an explicit
+  namespace and member identity. Records use a map of field names.
+- `Eval.Env` uses persistent maps of resolved ids to slots initialized
+  once. Allocation preserves enclosing environments, and guards reject
+  missing bindings, premature reads, duplicate allocation and repeated
+  initialization as internal invariant failures. Each invocation and
+  struct evaluation allocates its own parameter and local slots.
+- Closures retain their defining environment, originating program, source
+  site, parameters, body and designated identity-capture slots. Creation
+  retrieves slots without reading their values. Retaining the originating
+  program also preserves nested lambda metadata when a closure is passed
+  to a caller from another program.
+- `Eval.enter_scope` allocates all bindings and installs lambdas before
+  computed entries run. `Env.allocate`, `Eval.install_lambdas` and
+  `Eval.initialize_binding` are also available separately, so step 10 can
+  supply generated bindings and evaluate ensures between spec entries.
+- `Eval.expr` evaluates literals, variables, primitive function values,
+  lists, projections, lambdas, closure applications and structs. Closure
+  calls normalize no arguments to `{}`, including accepting an explicit
+  empty record for a zero-parameter lambda. Computed bindings run in
+  source order; a block evaluates its result afterwards, and a record
+  exposes only its fields.
+- `Eval.file` returns the initialized private environment and exported
+  record without executing specs. `Eval.apply`, `Eval.field` and
+  `Env.find` support calls and lookup from the runner. Primitive
+  application and label `case` remain for 9c; equality and stack diagnostics
+  remain for 9d. Pending execution operations raise `Eval.Not_implemented`.
+- `test/test_eval.ml` adds 48 tests, for 97 total. Runtime sources pass
+  `Check.file` before evaluation. Coverage includes hoisting, computed
+  initialization order, later captures, blocks, exported and private
+  bindings, lexical shadowing, escaping closures, repeated invocations,
+  recursive sibling slots, cross-program callbacks, primitive and opaque
+  values, scope staging for specs and initialization guards.
+- `dune test` and `dune build` pass; existing initialization and pipeline
+  coverage remains unchanged. Arithmetic semantics are not retested.
 
 ### Tests and completion
 

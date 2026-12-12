@@ -1,6 +1,7 @@
-(* Step 9a: capture metadata, independently of typing and execution. Every
-   source is lowered and initialization-checked; expected capture lists
-   follow lambda sites in source order and bindings in resolved-id order. *)
+(* Capture metadata is tested independently of typing and execution:
+   expected lists follow lambda sites in source order and bindings in
+   resolved-id order. Runtime tests additionally check every source before
+   evaluating it. *)
 module Core = Duetto.Core
 module Eval = Duetto.Eval
 module Captures = Eval.Captures
@@ -27,6 +28,47 @@ let check name source expected =
 let capture_ids (program : Eval.program) (lambda : Core.expr) =
   Captures.find program.captures lambda.loc.start_pos
   |> List.map (fun (v : Core.var) -> v.id)
+
+let checked_program source =
+  let core = lower source in
+  ignore (Duetto.Check.file core);
+  Eval.prepare core
+
+let run source =
+  let program = checked_program source in
+  (program, Eval.file program)
+
+let binding (program : Eval.program) name =
+  List.find (fun (binding : Core.binding) -> binding.var.name = name) program.core.bindings
+
+let lookup program (instance : Eval.instance) name =
+  Eval.Env.find instance.env (binding program name).var
+
+(* A finite observation for test output. Never compare or print a whole
+   closure environment, which includes recursive links through slots. *)
+let rec value_text = function
+  | Eval.Num n -> Duetto.Num.to_string n
+  | Eval.String s -> Printf.sprintf "%S" s
+  | Eval.Label label -> "'" ^ label
+  | Eval.List items -> "[" ^ String.concat ", " (List.map value_text items) ^ "]"
+  | Eval.Record fields ->
+      let fields = Eval.Fields.bindings fields in
+      "{" ^ String.concat ", " (List.map (fun (name, value) -> name ^ ": " ^ value_text value) fields) ^ "}"
+  | Eval.Closure _ -> "<closure>"
+  | Eval.Builtin builtin -> "%" ^ Duetto.Builtins.to_string builtin
+  | Eval.Opaque { namespace; member } -> Printf.sprintf "<opaque %d:%d>" namespace member
+
+let check_value expected value = Alcotest.(check string) "value" expected (value_text value)
+
+let runtime name source result expected =
+  test name (fun () ->
+    let program, instance = run source in
+    check_value expected (lookup program instance result))
+
+let internal_error expected f =
+  match f () with
+  | _ -> Alcotest.fail "expected an internal invariant failure"
+  | exception Invalid_argument message -> Alcotest.(check string) "internal error" expected message
 
 let () =
   Alcotest.run "eval"
@@ -206,5 +248,184 @@ let () =
             Alcotest.(check (list (pair string (list int)))) "same core" first (snapshot (Eval.prepare core));
             Alcotest.(check (list (pair string (list int)))) "same source" first (snapshot (prepare source));
             Alcotest.(check string) "unchanged core" before (Core.to_string core));
+        ] );
+      ( "runtime values",
+        [
+          runtime "numeric literal" "answer = 42" "answer" "42";
+          runtime "string literal" "answer = \"hello\"" "answer" "\"hello\"";
+          runtime "label literal" "answer = 'ready" "answer" "'ready";
+          runtime "empty list" "answer = []" "answer" "[]";
+          runtime "lists keep their elements" "answer = [[1, 2], [3]]" "answer" "[[1, 2], [3]]";
+          runtime "record contains only its fields"
+            "answer = { hidden = 1, visible: hidden }" "answer" "{visible: 1}";
+          runtime "nested projection"
+            "record = { child: { value: 2 } }, answer = record.child.value" "answer" "2";
+          runtime "primitive function is a value"
+            "get = () -> length, answer = get()" "answer" "%length";
+          runtime "primitive function can pass through a parameter"
+            "id = f -> f, answer = id(map)" "answer" "%map";
+          runtime "closures can be stored in data"
+            "id = x -> x, answer = [{ fn: id }]" "answer" "[{fn: <closure>}]";
+          test "opaque value passes through a captured parameter" (fun () ->
+            let program, instance = run "keep = x -> { get: () -> x }" in
+            let opaque = Eval.Opaque { namespace = 7; member = 2 } in
+            let record = Eval.apply (lookup program instance "keep") [ opaque ] in
+            check_value "<opaque 7:2>" (Eval.apply (Eval.field record "get") []));
+        ] );
+      ( "scope initialization",
+        [
+          test "empty file exports an empty record" (fun () ->
+            let _, instance = run "" in
+            check_value "{}" instance.exports);
+          test "file keeps private bindings and exports only fields" (fun () ->
+            let program, instance = run
+                "T: Num, hidden = 1, answer: hidden, spec s { ensure answer == 1 }"
+            in
+            check_value "{answer: 1}" instance.exports;
+            check_value "1" (lookup program instance "hidden"));
+          runtime "computed bindings are initialized in source order"
+            "first = 1, second = first, answer = [second, first]" "answer" "[1, 1]";
+          runtime "computed file fields read initialized fields"
+            "a: 1, b: a, spec s { ensure a == 1, ensure b == 1 }" "b" "1";
+          runtime "computed nested fields read initialized fields"
+            "r = { a: 1, b: a }, answer = r.b" "answer" "1";
+          runtime "block result runs after its bindings"
+            "answer = { first = 1, second = first, <<[second, first] }" "answer" "[1, 1]";
+          runtime "block result can build a record"
+            "answer = { hidden = 2, <<{ visible: hidden } }" "answer" "{visible: 2}";
+          runtime "lambda is available before its source entry"
+            "answer = id(2), id = x -> x" "answer" "2";
+          runtime "nested lambda is hoisted"
+            "answer = { first = id(2), id = x -> x, <<first }" "answer" "2";
+          runtime "every sibling is installed before computations"
+            "f = () -> g(), answer = f(), g = () -> 1" "answer" "1";
+          runtime "later computed capture is not read at closure creation"
+            "f = () -> later, later = 1, answer = f()" "answer" "1";
+          runtime "transitive sibling capture is ready at the call"
+            "f = () -> g(), g = () -> later, later = 1, answer = f()" "answer" "1";
+          runtime "nested later capture"
+            "answer = { f = () -> later, later = 2, <<f() }" "answer" "2";
+          runtime "nested lambda field reads a private local"
+            "r = { read: () -> hidden, hidden = 2 }, answer = r.read()" "answer" "2";
+          runtime "an unused recursive body is deferred"
+            "f = x -> f(x), answer = 1" "answer" "1";
+          runtime "file initialization leaves specs for the runner"
+            "spec s { ensure 'false }, answer = 1" "answer" "1";
+          test "scope setup defers computed entries" (fun () ->
+            let program = checked_program "x = 1, f = () -> x" in
+            let env = Eval.enter_scope program Eval.Env.empty program.core.bindings in
+            check_value "<closure>" (Eval.Env.find env (binding program "f").var);
+            internal_error "Eval: binding 'x#0' at :1:1 is read before initialization"
+              (fun () -> Eval.Env.find env (binding program "x").var);
+            Eval.initialize_binding program env (binding program "x");
+            check_value "1" (Eval.Env.find env (binding program "x").var));
+          test "transitive identity captures share the later slot without reading it" (fun () ->
+            let program = checked_program "f = () -> g(), g = () -> later, later = 1" in
+            let env = Eval.enter_scope program Eval.Env.empty program.core.bindings in
+            let f = Eval.Env.find env (binding program "f").var in
+            match f with
+            | Eval.Closure { captures = [ captured ]; _ } ->
+                Alcotest.(check int) "captured binding" (binding program "later").var.id captured.var.id;
+                Alcotest.(check bool) "shared scope slot" true
+                  (captured == Eval.Env.slot env (binding program "later").var);
+                Alcotest.(check bool) "capture initially uninitialized" true (Option.is_none captured.contents);
+                Eval.initialize_binding program env (binding program "later");
+                check_value "1" (Eval.Env.read captured);
+                check_value "1" (Eval.apply f [])
+            | _ -> Alcotest.fail "expected a closure with one identity capture");
+          test "scope operations can interleave a spec's generated binding" (fun () ->
+            let program = checked_program
+                "spec s { f = () -> x, x = some(Num), ensure f() == x }"
+            in
+            match program.core.specs with
+            | [ { entries = Core.Let (f, value) :: Core.Some_value (x, _, _) :: _; _ } ] ->
+                let env = Eval.Env.allocate Eval.Env.empty [ f; x ] in
+                Eval.install_lambdas program env [ { Core.var = f; is_field = false; value } ];
+                let closure = Eval.Env.find env f in
+                Eval.Env.initialize env x (Eval.Num (Duetto.Num.of_string "1"));
+                check_value "1" (Eval.apply closure [])
+            | _ -> Alcotest.fail "expected a spec with a lambda and some binding");
+        ] );
+      ( "closure calls",
+        [
+          runtime "multiple parameters"
+            "pick = (first, second) -> second, answer = pick(1, 2)" "answer" "2";
+          runtime "zero arguments"
+            "f = () -> 2, answer = f()" "answer" "2";
+          runtime "explicit empty-record argument to a zero-parameter lambda"
+            "f = () -> 2, answer = f({})" "answer" "2";
+          runtime "no arguments pass an empty record to a unary lambda"
+            "id = x -> x, answer = id()" "answer" "{}";
+          runtime "a parameter shadows a file local"
+            "x = 1, id = x -> x, answer = id(2)" "answer" "2";
+          runtime "a block local shadows a file local"
+            "x = 1, answer = { x = 2, read = () -> x, <<read() }" "answer" "2";
+          runtime "a callback is an ordinary closure"
+            "call = (f, x) -> f(x), answer = call(x -> x, 2)" "answer" "2";
+          runtime "an escaping lambda retains its parameter"
+            "make = x -> () -> x, f = make(1), answer = f()" "answer" "1";
+          runtime "an escaping lambda retains a computed local"
+            "make = x -> { local = x, get = () -> local, <<get }, f = make(1), answer = f()"
+            "answer" "1";
+          runtime "later invocations preserve earlier parameter captures"
+            "make = x -> () -> x, first = make(1), second = make(2), answer = [first(), second(), first()]"
+            "answer" "[1, 2, 1]";
+          runtime "later invocations preserve earlier struct locals"
+            "make = x -> { local = x, get = () -> local, <<get }, first = make(1), second = make(2), answer = [first(), second(), first()]"
+            "answer" "[1, 2, 1]";
+          runtime "callbacks use the defining invocation's environment"
+            "make = x -> { f = () -> x, run = g -> g(), <<{ f, run } }, a = make(1), b = make(2), answer = [b.run(a.f), a.run(b.f)]"
+            "answer" "[1, 2]";
+          test "mutually recursive closures share initialized sibling slots" (fun () ->
+            let program, instance = run "f = x -> g(x), g = x -> f(x)" in
+            match lookup program instance "f", lookup program instance "g" with
+            | Eval.Closure f, Eval.Closure g ->
+                Alcotest.(check int) "f has no external captures" 0 (List.length f.captures);
+                Alcotest.(check int) "g has no external captures" 0 (List.length g.captures);
+                Alcotest.(check bool) "f sees g's slot" true
+                  (Eval.Env.slot f.env (binding program "g").var == Eval.Env.slot instance.env (binding program "g").var);
+                Alcotest.(check bool) "g sees f's slot" true
+                  (Eval.Env.slot g.env (binding program "f").var == Eval.Env.slot instance.env (binding program "f").var)
+            | _ -> Alcotest.fail "expected two closures");
+          test "a closure retains its originating program" (fun () ->
+            let a_program, a = run "make = x -> () -> x" in
+            let b_program, b = run "call = f -> f(2)" in
+            let f = Eval.apply (lookup b_program b "call") [ lookup a_program a "make" ] in
+            check_value "2" (Eval.apply f []));
+        ] );
+      ( "environment invariants",
+        [
+          test "a slot is initialized once" (fun () ->
+            let program = checked_program "x = 1" in
+            let var = (binding program "x").var in
+            let env = Eval.Env.allocate Eval.Env.empty [ var ] in
+            Eval.Env.initialize env var (Eval.Label "first");
+            internal_error "Eval: binding 'x#0' at :1:1 is already initialized"
+              (fun () -> Eval.Env.initialize env var (Eval.Label "second"));
+            check_value "'first" (Eval.Env.find env var));
+          test "allocating a scope preserves the enclosing environment" (fun () ->
+            let program = checked_program "x = 1, y = x" in
+            let x = (binding program "x").var and y = (binding program "y").var in
+            let outer = Eval.Env.allocate Eval.Env.empty [ x ] in
+            Eval.Env.initialize outer x (Eval.Label "outer");
+            let inner = Eval.Env.allocate outer [ y ] in
+            Eval.Env.initialize inner y (Eval.Label "inner");
+            check_value "'outer" (Eval.Env.find inner x);
+            internal_error "Eval: binding 'y#1' at :1:8 is not allocated"
+              (fun () -> Eval.Env.find outer y));
+          test "an existing binding cannot be allocated again" (fun () ->
+            let program = checked_program "x = 1" in
+            let var = (binding program "x").var in
+            let env = Eval.Env.allocate Eval.Env.empty [ var ] in
+            internal_error "Eval: binding 'x#0' at :1:1 is already allocated"
+              (fun () -> Eval.Env.allocate env [ var ]));
+          test "separate file initializations allocate independent slots" (fun () ->
+            let program = checked_program "x = 1, get = () -> x" in
+            let first = Eval.file program and second = Eval.file program in
+            let x = (binding program "x").var in
+            Alcotest.(check bool) "fresh slots" true
+              (Eval.Env.slot first.env x != Eval.Env.slot second.env x);
+            check_value "1" (Eval.apply (lookup program first "get") []);
+            check_value "1" (Eval.apply (lookup program second "get") []));
         ] );
     ]
