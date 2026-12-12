@@ -33,7 +33,7 @@ generated values.
 | 7c | Re-typing specs against signatures (`lib/spec.ml`) | done |
 | 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | done |
 | 8 | The initialization-order check (`lib/init_order.ml`) | done |
-| 9 | The evaluator, with function identity (`lib/eval.ml`) | planned below |
+| 9 | Shared dependency analysis and the evaluator, with function identity (`lib/dependency.ml`, `lib/eval.ml`) | planned below |
 | 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | planned below |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
@@ -653,35 +653,145 @@ lambda; the invoice example passes.
 
 ---
 
-## Step 9: the evaluator (`lib/eval.ml`)
+## Step 9: shared dependency analysis and the evaluator
 
-### Design
+**Goal:** interpret a checked `Core.file`, preserving structural equality
+and function identity. Spec execution, generators and the test executable
+belong to step 10.
 
-- **Values**: numbers (`Num`), strings, labels, lists, records, closures,
-  built-ins (`length`, `map` and the others can be passed as values), and
-  opaque tokens for `?A`.
-- **Structs**: lambda bindings are created first, with every binding of the
-  struct in scope, then computed bindings are evaluated in source order. A
-  record keeps its fields; a block gives its result. Reading a binding
-  before it is initialized is an internal error, which step 8 rules out.
-- **Function identity** (design draft, section 5.1): a closure carries its
-  lambda's site, the lambda's source position, unique within a file, so the
-  core form needs no change; and its identity captures, computed in a pass
-  before evaluation: the outside variables of every sibling lambda it can
-  reach, using the checker's dependency analysis. Two closures are `==` iff
-  they have the same site and equal captures. Captures are read when
-  comparing, since a sibling's capture may not be initialized when the
-  closure is created.
-- **`==`** is structural, with record fields in any order, and wheel
-  equality on numbers (`0 / 0 == 0 / 0`).
-- **Runtime errors**: none for checked programs, except running out of
-  stack, reported as an error.
+### Module boundaries
 
-### Tests
+- **`lib/dependency.ml`**: extract the binding index, scope information,
+  free references and evaluation contexts from `Init_order.analyze` and
+  `Init_order.references`. Both initialization checking and capture
+  analysis use this module. It traverses every core expression form,
+  including nested lambdas, structs and spec bodies, and retains resolved
+  ids, source order, reference positions, calls versus value mentions, and
+  lambda execution boundaries. Its records describe the core directly;
+  initialization diagnostics are constructed by `Init_order`.
+- **`lib/init_order.ml`**: retain initialization validation, witness
+  selection and diagnostics, consuming the shared analysis. Its public
+  `file` entry point, checking behavior and messages stay the same.
+  `Infer.mentions` and inference's typing components are unchanged.
+- **`lib/eval.ml`**: values, environments, execution and equality, with a
+  `Captures` submodule deriving closure identity metadata from the shared
+  analysis. Preparation and evaluation are separate, so metadata is built
+  once and reused for all spec cases in step 10.
 
-Arithmetic and exactness, records, blocks, closures, recursion and mutual
-recursion, built-ins, and section 5.1's examples: `adder(1) == adder(1)`,
-and `make(1) != make(2)` through a sibling.
+The shared module is preferred to having the evaluator depend on
+initialization-checking internals, even though it requires refactoring
+step 8. The existing initialization tests guard that refactoring.
+
+### Values and environments
+
+- **Values**: numbers (`Num.t`), strings, labels (Duetto tags), lists,
+  records, closures, primitive functions and opaque generated values.
+  `Never` has no runtime value.
+- **Primitive functions**: represent `Builtins.t` values explicitly.
+  `length`, `map`, `fold`, `filter` and the arithmetic and concatenation
+  primitives all use the same application path as closures. Their internal
+  identifiers are separate from Duetto tags such as `'true`.
+- **Opaque generated values**: represent the abstract values that step 10
+  will supply for `some(?A)`, using an explicit namespace and member
+  identity. Duetto code can pass, store and compare them; their contents
+  are inaccessible. They introduce no source syntax, and the evaluator
+  performs no generation or random draws.
+- **Environments**: key lexical bindings by `Core.var.id`, with slots
+  initialized once. Every struct evaluation and function invocation gets
+  fresh slots, so repeated or recursive calls cannot overwrite earlier
+  closures' captures. Both `Core.Var` and `Core.Field` read their resolved
+  binding's slot.
+- **Struct initialization**: allocate all binding slots, install every
+  syntactic lambda binding, then evaluate computed bindings in source
+  order. A record exposes only its fields; a block evaluates its result
+  after its bindings. The file retains its private environment as well as
+  producing the exported record.
+- **Closures**: retain their parameters, body, lexical environment, lambda
+  site and designated identity-capture slots. Captures are read when
+  comparing, since a later computed capture may still be uninitialized
+  when the closure is installed.
+
+### Capture analysis and equality
+
+- **Sites**: use the lambda's source position, unique within a file, as
+  already decided. The core form needs no change. Prepare metadata for
+  every lambda, including lambdas in spec bodies.
+- **Sibling groups**: in each struct or spec, syntactic lambda bindings
+  form one group. For each member, separate references to group members
+  from external free references. Follow sibling references transitively
+  with a visited set, and collect the external captures of every reachable
+  member. Deduplicate captures by resolved id and order them
+  deterministically. An unrelated sibling contributes no captures.
+- **Anonymous lambdas**: capture their free variables. A referenced lambda
+  outside a closure's own sibling group is captured as a function value.
+  Parameters and declarations inside the lambda are excluded from its free
+  references; nested lambdas' external dependencies are included.
+- **Equality**: implement it explicitly. Numbers use `Num.equal`; strings
+  and labels compare their values; lists compare positionally; records
+  compare their complete field sets and corresponding values, independent
+  of order, including fields hidden by an open type. Primitive functions
+  compare by `Builtins.t` identity, and opaque values by namespace and
+  member identity. Closures compare by site and recursively equal identity
+  captures. Compare only designated capture slots, since whole lexical
+  environments contain recursive sibling links. Initialization checking
+  is the precondition for capture equality terminating (design draft,
+  section 5.1).
+
+### Execution and interface
+
+- **Expressions**: implement every `Core.expr_node`, explicitly evaluating
+  operands and arguments from left to right. A label `case` evaluates only
+  the selected branch. Closure calls extend their lexical environment with
+  fresh parameter slots.
+- **Unit calls**: normalize no arguments to one empty-record argument,
+  matching inference. A zero-parameter lambda accepts that argument, so
+  `f()`, `f({})` and passing such a lambda to `map([{}], f)` agree.
+- **Primitives**: dispatch arithmetic to the existing `Num` operations,
+  including `Num.rem`, and implement string concatenation, `length`,
+  left-to-right `fold`, `map` and `filter`. Callbacks use ordinary
+  application; map and filter preserve list order.
+- **Entry points**: prepare a checked core file, initialize its bindings,
+  evaluate an expression in an environment, apply a function, compare
+  values and look up bindings. Scope allocation and lambda installation
+  are separate from evaluating computed entries, so step 10 can interleave
+  spec locals, generated values and ensures without duplicating scope
+  handling. File initialization itself does not run specs.
+- **Errors**: report `Stack_overflow` through the diagnostic system at
+  evaluation entry points, with source context. Reading an uninitialized
+  slot or encountering an impossible value shape is an internal invariant
+  failure; checked programs have no ordinary runtime type or arithmetic
+  errors.
+
+### Sub-steps
+
+Each sub-step is implemented, tested and reviewed before the next starts.
+
+| Sub-step | Content | Tested by |
+| --- | --- | --- |
+| 9a | Extract `Dependency`, refactor `Init_order` to consume it, and implement capture metadata in `Eval.Captures` | existing step 8 and pipeline tests; direct and transitive captures, self and mutual recursion, unrelated siblings, file fields, shadowing, anonymous and nested lambdas, and spec lambdas |
+| 9b | Values, lexical environments, fresh slots, closure creation and struct initialization | hoisting, later computed captures, source order, fields versus private locals, blocks, escaping closures and independent invocations |
+| 9c | Expression evaluation, application and every primitive | primitive dispatch and application, string concatenation, unit calls, higher-order calls, list order, empty lists, selected case branches and terminating recursion |
+| 9d | Structural and function equality, runtime diagnostics and integration | section 5.1 examples, distinct lambda sites, equality through lists and records, record field order and hidden fields, primitive and opaque value identity, stack exhaustion, and checked invoice field calls |
+
+### Tests and completion
+
+- Add `test/test_eval.ml` and its Dune stanza. Focused capture tests can
+  inspect prepared metadata; behavioral tests evaluate checked sources.
+- Preserve the existing initialization diagnostics, chain ordering and
+  error precedence through the dependency refactor.
+- For arithmetic, test evaluator dispatch and application only. Exactness,
+  wheel arithmetic, division by zero and remainder semantics are already
+  covered by `test/test_num.ml`; do not duplicate that numeric test suite.
+- Reproduce section 5.1's examples: `adder(1) == adder(1)` is `'true`,
+  `adder(1) == adder(2)` is `'false`, and `make(1) == make(2)` is `'false`
+  through the sibling's capture. A returned `id` must remain equal across
+  calls when only an unrelated sibling captures a changing argument.
+- Parse and lower `examples/invoice.duetto` once, run `Check.file`, prepare
+  and initialize the evaluator, and invoke representative exported fields
+  with concrete inputs. Check their results without adding spec execution.
+- Run `dune test` and `dune build`. Update this plan with implementation and
+  validation results as each sub-step completes. Step 10 retains
+  generators, spec execution, reports and `duetto-test`.
 
 ---
 
@@ -734,4 +844,7 @@ acceptance test: every spec of `examples/invoice.duetto` passes.
 5. **Case counts**: 100 for a spec with `some`, one run otherwise.
 6. **A separate `duetto-test` executable**; `duetto-check` is unchanged.
 7. **Shrinking is deferred.**
-
+8. **Dependency analysis is shared** in `lib/dependency.ml`, with step 8
+   refactored to consume it before the evaluator uses it for captures.
+9. **Numeric semantics remain tested in `test_num.ml`.** Evaluator tests
+   cover primitive dispatch and application rather than repeating them.
