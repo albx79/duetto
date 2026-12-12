@@ -33,7 +33,7 @@ generated values.
 | 7c | Re-typing specs against signatures (`lib/spec.ml`) | done |
 | 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | done |
 | 8 | The initialization-order check (`lib/init_order.ml`) | done |
-| 9 | Shared dependency analysis and the evaluator, with function identity (`lib/dependency.ml`, `lib/eval.ml`) | planned below |
+| 9 | Shared dependency analysis and the evaluator, with function identity (`lib/dependency.ml`, `lib/eval.ml`) | 9a done; 9b-9d planned below |
 | 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | planned below |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
@@ -538,11 +538,12 @@ needs it to terminate (design draft, section 5.1).
   possibly called.
 - **The message** gives the chain, as in section 3.5: "'f_res' at 4:3 is
   used before it is initialized: f_res calls f, f calls g, g reads f_res".
-- **A standalone core analysis** in `lib/init_order.ml`, independent of
-  inference. Its binding index and reference graph are separate from
-  validation, so step 9 can reuse the analysis. `Infer.mentions` and its
-  typing components are unchanged: they omit file fields and do not carry
-  the scope, execution context or reference positions this check needs.
+- **A standalone core analysis** in `lib/dependency.ml`, extracted from
+  `lib/init_order.ml` in step 9a, independent of inference. Its binding
+  index and reference graph are shared with capture analysis; validation
+  remains in `Init_order`. `Infer.mentions` and its typing components are
+  unchanged: they omit file fields and do not carry the scope, execution
+  context or reference positions this check needs.
 - **Execution boundaries.** Eager nested structs run during their
   containing entry. A lambda body runs later: dependencies outside it
   are checked at its uses, not at its declaration position. Parameters
@@ -572,8 +573,9 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 
 ### Step 8a: implemented
 
-- `Init_order.analyze` indexes file bindings by their resolved ids and
-  source positions, classifies syntactic lambdas, and records reference
+- `Init_order.analyze` (now `Dependency.analyze`, after step 9a) indexes
+  file bindings by their resolved ids and source positions, classifies
+  syntactic lambdas, and records reference
   occurrences separately from validation. The traversal includes every
   core expression form and distinguishes callee references from value
   mentions.
@@ -661,10 +663,10 @@ belong to step 10.
 
 ### Module boundaries
 
-- **`lib/dependency.ml`**: extract the binding index, scope information,
-  free references and evaluation contexts from `Init_order.analyze` and
-  `Init_order.references`. Both initialization checking and capture
-  analysis use this module. It traverses every core expression form,
+- **`lib/dependency.ml`**: the binding index, scope information, free
+  references and evaluation contexts extracted in 9a from
+  `Init_order.analyze` and `Init_order.references`. Both initialization
+  checking and capture analysis use this module. It traverses every core expression form,
   including nested lambdas, structs and spec bodies, and retains resolved
   ids, source order, reference positions, calls versus value mentions, and
   lambda execution boundaries. Its records describe the core directly;
@@ -768,15 +770,43 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 
 | Sub-step | Content | Tested by |
 | --- | --- | --- |
-| 9a | Extract `Dependency`, refactor `Init_order` to consume it, and implement capture metadata in `Eval.Captures` | existing step 8 and pipeline tests; direct and transitive captures, self and mutual recursion, unrelated siblings, file fields, shadowing, anonymous and nested lambdas, and spec lambdas |
+| 9a (done) | Extract `Dependency`, refactor `Init_order` to consume it, and implement capture metadata in `Eval.Captures` | existing step 8 and pipeline tests; direct and transitive captures, self and mutual recursion, unrelated siblings, file fields, shadowing, anonymous and nested lambdas, and spec lambdas |
 | 9b | Values, lexical environments, fresh slots, closure creation and struct initialization | hoisting, later computed captures, source order, fields versus private locals, blocks, escaping closures and independent invocations |
 | 9c | Expression evaluation, application and every primitive | primitive dispatch and application, string concatenation, unit calls, higher-order calls, list order, empty lists, selected case branches and terminating recursion |
 | 9d | Structural and function equality, runtime diagnostics and integration | section 5.1 examples, distinct lambda sites, equality through lists and records, record field order and hidden fields, primitive and opaque value identity, stack exhaustion, and checked invoice field calls |
 
+### Step 9a: implemented
+
+- `Dependency.analyze` and `Dependency.references` now provide the shared
+  binding index, free occurrences, scopes and eager evaluation contexts.
+  Evaluation sites describe core bindings, ensures and block results;
+  `Init_order` constructs their diagnostics and retains validation and
+  witness selection. The analysis also indexes every named and anonymous
+  lambda, including spec lambdas, with its source site, sibling-group
+  membership and free references.
+- `Eval.Captures.analyze` follows references within each lambda's own
+  sibling group with a visited set, collecting external captures of every
+  reachable member. Functions outside the group are captured as values;
+  computed bindings are not expanded. Captures are deduplicated and sorted
+  by resolved id, and indexed by lambda source position.
+- `Eval.prepare` retains the core and its prepared capture metadata.
+  `Eval.Captures.find` retrieves a lambda's captures by site. Preparation
+  reads no runtime values, executes no specs and leaves the core unchanged.
+  Runtime values and execution remain for 9b onwards.
+- `test/test_eval.ml` adds 49 focused tests for direct and transitive
+  captures, cycles, unrelated siblings, file and nested fields, lexical
+  boundaries, computed aliases, shadowing by resolved id, discovery under
+  every expression form, spec scopes, filenames and source sites, and
+  deterministic preparation without core mutation.
+- `dune test` and `dune build` pass. All 89 initialization tests and the
+  existing pipeline tests pass with their original expected diagnostics,
+  witness chains, error precedence, signatures and warnings.
+
 ### Tests and completion
 
-- Add `test/test_eval.ml` and its Dune stanza. Focused capture tests can
-  inspect prepared metadata; behavioral tests evaluate checked sources.
+- Extend `test/test_eval.ml` as each sub-step completes. Focused capture
+  tests inspect prepared metadata; behavioral tests evaluate checked
+  sources.
 - Preserve the existing initialization diagnostics, chain ordering and
   error precedence through the dependency refactor.
 - For arithmetic, test evaluator dispatch and application only. Exactness,
