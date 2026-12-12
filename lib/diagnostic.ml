@@ -88,6 +88,22 @@ type extraction_conflict =
       general_type : string;
     }
 
+(* Initialization-order witnesses. Endpoints name declarations, while
+   [at] is the position of the reference between them. *)
+type initialization_binding = {
+  name : string;
+  position : position;
+}
+
+type initialization_action = Calls | Mentions | Reads
+
+type initialization_step = {
+  source : initialization_binding;
+  target : initialization_binding;
+  action : initialization_action;
+  at : position;
+}
+
 type error =
   | Unexpected_character of {
       character: string;
@@ -220,6 +236,13 @@ type error =
   | Not_supported of {
       feature: string;
       position: position;
+    }
+
+  (* Initialization order (lib/init_order.ml). *)
+  | Initialization_order of {
+      binding : initialization_binding;
+      initializing : initialization_binding;
+      chain : initialization_step list;
     }
 
   (* Type inference (lib/infer.ml). Types are printed with shared variable
@@ -527,6 +550,15 @@ let string_of_error = function
       Printf.sprintf
         "'%s' at %s is defined later in the same struct: a binding that is not a lambda is visible only to later entries"
         name (string_of_position position)
+
+  | Initialization_order { binding; chain; _ } ->
+      let step { source; target; action; _ } =
+        let verb = match action with Calls -> "calls" | Mentions -> "mentions" | Reads -> "reads" in
+        Printf.sprintf "%s %s %s" source.name verb target.name
+      in
+      Printf.sprintf "'%s' at %s is used before it is initialized:\n  %s"
+        binding.name (string_of_position binding.position)
+        (String.concat ", " (List.map step chain))
 
   | Duplicate_name { name; position } ->
       Printf.sprintf "'%s' at %s is already defined in the same scope"

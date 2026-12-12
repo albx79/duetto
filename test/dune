@@ -52,6 +52,11 @@
  (libraries duetto alcotest))
 
 (test
+ (name test_init_order)
+ (modules test_init_order)
+ (libraries duetto alcotest))
+
+(test
  (name test_usage)
  (modules test_usage)
  (libraries duetto alcotest))

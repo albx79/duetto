@@ -29,7 +29,7 @@ section 7.4:
 | 7b | Checking messages: paths in unification failures, result handlers, label sources | done |
 | 7c | Re-typing specs against signatures (`lib/spec.ml`) | done |
 | 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | done |
-| 8 | The initialization-order check (`lib/init_order.ml`) | planned below |
+| 8 | The initialization-order check (`lib/init_order.ml`) | 8a done; 8b-8c planned below |
 | 9 | The evaluator, with function identity (`lib/eval.ml`) | planned below |
 | 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | planned below |
 
@@ -535,7 +535,61 @@ needs it to terminate (design draft, section 5.1).
   possibly called.
 - **The message** gives the chain, as in section 3.5: "'f_res' at 4:3 is
   used before it is initialized: f_res calls f, f calls g, g reads f_res".
-- `lib/init_order.ml`, run by `Check.file` right after lowering.
+- **A standalone core analysis** in `lib/init_order.ml`, independent of
+  inference. Its binding index and reference graph are separate from
+  validation, so step 9 can reuse the analysis. `Infer.mentions` and its
+  typing components are unchanged: they omit file fields and do not carry
+  the scope, execution context or reference positions this check needs.
+- **Execution boundaries.** Eager nested structs run during their
+  containing entry. A lambda body runs later: dependencies outside it
+  are checked at its uses, not at its declaration position. Parameters
+  and bindings created inside the lambda are not prerequisites of the
+  call; initialization inside its body is checked separately.
+- **References and witnesses.** Both `Core.Var` and `Core.Field` count.
+  All expression forms and case branches are traversed conservatively.
+  Direct calls and value mentions retain their positions. A cycle-safe,
+  breadth-first search finds a short chain, with source order breaking
+  ties; an initialized computed binding need not be expanded again.
+- **Diagnostics** are structured `Diagnostic.Error` values naming the
+  unavailable binding, the initializer or ensure, and the reference
+  chain. Value mentions are described as mentions, not definite calls.
+- `Init_order.file : Core.file -> unit`, run by `Check.file` before spec
+  elaboration once the complete check is integrated in 8c. Lowering's
+  scope errors still come first; initialization errors precede typing.
+
+### Sub-steps
+
+Each sub-step is implemented, tested and reviewed before the next starts.
+
+| Sub-step | Content | Tested by |
+| --- | --- | --- |
+| 8a (done) | File binding index, conservative references, top-level initialization checks and chain diagnostics; no pipeline integration | section 3.5's examples adapted to file level, early and safe calls, recursion, fields, value mentions, shadowing and deterministic chains |
+| 8b | Nested scope and containing-entry tracking, lambda execution boundaries, spec locals and `some`, ensures and block results | nested early reads and safe variants; lambda-local initialization; spec entry order and the fully initialized file |
+| 8c | `Check.file` integration, pipeline documentation and acceptance checks | error precedence, existing signatures and warnings, and the invoice example |
+
+### Step 8a: implemented
+
+- `Init_order.analyze` indexes file bindings by their resolved ids and
+  source positions, classifies syntactic lambdas, and records reference
+  occurrences separately from validation. The traversal includes every
+  core expression form and distinguishes callee references from value
+  mentions.
+- `Init_order.file` checks each file-level computed initializer in source
+  order. It follows reachable lambdas breadth first, with a visited set
+  per initializer, and rejects computed reads at or after the initializer.
+  Available computed bindings are not expanded. Parameters and nested
+  declarations are distinguished from file bindings by their unique ids.
+- `Diagnostic.Initialization_order` retains the unavailable declaration,
+  the binding being initialized, and each chain edge's declaration and
+  reference positions. Messages distinguish calls, mentions and reads;
+  shortest chains win, with occurrence order breaking ties.
+- `test/test_init_order.ml` has 35 focused tests, independent of typing:
+  the section 3.5 examples at file level, safe and early calls, aliases,
+  self and mutual recursion, fields, higher-order mentions, conservative
+  traversal, shadowing, chain selection and positions with a filename.
+- **The pass is partial and not yet integrated.** Nested expressions
+  contribute file references, but their own initialization order and all
+  spec bodies are left to 8b. `Check.file` remains unchanged until 8c.
 
 ### Tests
 
