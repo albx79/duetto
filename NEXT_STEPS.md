@@ -33,7 +33,7 @@ generated values.
 | 7c | Re-typing specs against signatures (`lib/spec.ml`) | done |
 | 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | done |
 | 8 | The initialization-order check (`lib/init_order.ml`) | done |
-| 9 | Shared dependency analysis and the evaluator, with function identity (`lib/dependency.ml`, `lib/eval.ml`) | 9a-9b done; 9c-9d planned below |
+| 9 | Shared dependency analysis and the evaluator, with function identity (`lib/dependency.ml`, `lib/eval.ml`) | 9a-9c done; 9d planned below |
 | 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | planned below |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
@@ -772,7 +772,7 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 | --- | --- | --- |
 | 9a (done) | Extract `Dependency`, refactor `Init_order` to consume it, and implement capture metadata in `Eval.Captures` | existing step 8 and pipeline tests; direct and transitive captures, self and mutual recursion, unrelated siblings, file fields, shadowing, anonymous and nested lambdas, and spec lambdas |
 | 9b (done) | Values, lexical environments, fresh slots, closure creation and struct initialization | hoisting, later computed captures, source order, fields versus private locals, blocks, escaping closures and independent invocations |
-| 9c | Expression evaluation, application and every primitive | primitive dispatch and application, string concatenation, unit calls, higher-order calls, list order, empty lists, selected case branches and terminating recursion |
+| 9c (done) | Expression evaluation, application and every primitive | primitive dispatch and application, string concatenation, unit calls, higher-order calls, list order, empty lists, selected case branches and terminating recursion |
 | 9d | Structural and function equality, runtime diagnostics and integration | section 5.1 examples, distinct lambda sites, equality through lists and records, record field order and hidden fields, primitive and opaque value identity, stack exhaustion, and checked invoice field calls |
 
 ### Step 9a: implemented
@@ -829,9 +829,9 @@ Each sub-step is implemented, tested and reviewed before the next starts.
   exposes only its fields.
 - `Eval.file` returns the initialized private environment and exported
   record without executing specs. `Eval.apply`, `Eval.field` and
-  `Env.find` support calls and lookup from the runner. Primitive
-  application and label `case` remain for 9c; equality and stack diagnostics
-  remain for 9d. Pending execution operations raise `Eval.Not_implemented`.
+  `Env.find` support calls and lookup from the runner. Step 9c completes
+  primitive application and label `case`; equality and stack diagnostics
+  remain for 9d.
 - `test/test_eval.ml` adds 48 tests, for 97 total. Runtime sources pass
   `Check.file` before evaluation. Coverage includes hoisting, computed
   initialization order, later captures, blocks, exported and private
@@ -840,6 +840,39 @@ Each sub-step is implemented, tested and reviewed before the next starts.
   values, scope staging for specs and initialization guards.
 - `dune test` and `dune build` pass; existing initialization and pipeline
   coverage remains unchanged. Arithmetic semantics are not retested.
+
+### Step 9c: implemented
+
+- `Eval.apply` dispatches primitive function values through
+  `Eval.primitive`, which handles every `Builtins.t` constructor.
+  Arithmetic delegates to the existing `Num` operations, including
+  `Num.rem`; concatenation operates on strings, and `length` returns the
+  number of list elements as a `Num`.
+- `fold` visits elements from left to right and calls its callback with
+  the accumulator first, then the element. `map` and `filter` also call
+  callbacks from left to right and preserve element order. All callbacks
+  use ordinary `Eval.apply`, including primitive callbacks and
+  zero-parameter lambdas receiving `{}`. Filter predicates must return
+  `'true` or `'false`; any other result is an internal invariant failure.
+- Label `case` evaluates its scrutinee and only the matching branch.
+  Selected branches use the current lexical environment and can evaluate
+  blocks, create closures or make recursive calls. A non-label scrutinee
+  or missing branch is an internal invariant failure with the case's
+  source position. Equality is the only expression operation still marked
+  `Eval.Not_implemented`; it and stack diagnostics remain for 9d.
+- `test/test_eval.ml` adds 49 tests, for 146 total. Coverage includes each
+  numeric primitive's dispatch, string concatenation, list primitives on
+  empty and nonempty lists, accumulator and result types, callback
+  captures, first-class primitives, unit callbacks, selected branches,
+  escaping closures and self and mutual recursion through label
+  transitions. Numeric semantics remain covered by `test_num.ml`.
+- Evaluation-order tests deliberately stage checked sources before their
+  computed bindings are initialized. The first premature read verifies
+  that callees precede arguments, arguments and list elements run from
+  left to right, and each list primitive calls callbacks from left to
+  right, using the existing initialization guards without adding effects.
+- `dune test` and `dune build` pass. Step 9d completes equality, runtime
+  diagnostics and invoice integration.
 
 ### Tests and completion
 

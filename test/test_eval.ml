@@ -428,4 +428,160 @@ let () =
             check_value "1" (Eval.apply (lookup program first "get") []);
             check_value "1" (Eval.apply (lookup program second "get") []));
         ] );
+      ( "primitive dispatch",
+        List.map
+          (fun (name, expression, expected) -> runtime name ("answer = " ^ expression) "answer" expected)
+          [ ("addition", "7 + 2", "9");
+            ("subtraction", "7 - 2", "5");
+            ("multiplication", "7 * 2", "14");
+            ("division", "8 / 2", "4");
+            ("remainder", "7 % 2", "1");
+            ("negation", "-7", "-7") ]
+        @ [
+          runtime "string concatenation"
+            "prefix = \"Hello, \", answer = prefix ++ \"Ada\"" "answer" "\"Hello, Ada\"";
+          runtime "empty string concatenation"
+            "answer = [\"\" ++ \"x\", \"x\" ++ \"\", \"\" ++ \"\"]" "answer" "[\"x\", \"x\", \"\"]";
+          runtime "length of empty and nonempty lists"
+            "answer = [length([]), length([{ n: 1 }, { n: 2 }])]" "answer" "[0, 2]";
+          runtime "primitive passed to a user function"
+            "call = (f, xs) -> f(xs), answer = call(length, [1, 2])" "answer" "2";
+          runtime "primitive projected from a record"
+            "r = { size: length }, answer = r.size([1, 2])" "answer" "2";
+        ] );
+      ( "list primitives",
+        [
+          runtime "fold receives accumulator then element in list order"
+            "answer = fold([\"a\", \"b\", \"c\"], \"start:\", (acc, x) -> acc ++ x)"
+            "answer" "\"start:abc\"";
+          runtime "fold accumulator has a different type from its elements"
+            "answer = fold(['a, 'b], \"\", (acc, x) -> acc ++ (case x { 'a -> \"A\", 'b -> \"B\" }))"
+            "answer" "\"AB\"";
+          runtime "fold empty list returns its initial value"
+            "answer = fold([], \"seed\", (acc, x) -> \"called\")" "answer" "\"seed\"";
+          runtime "fold callbacks retain their captures"
+            "suffix = \"!\", append = (acc, x) -> acc ++ x ++ suffix, answer = fold([\"a\", \"b\"], \"\", append)"
+            "answer" "\"a!b!\"";
+          test "fold accepts a primitive callback" (fun () ->
+            let num n = Eval.Num (Duetto.Num.of_string n) in
+            check_value "3"
+              (Eval.apply (Eval.Builtin Duetto.Builtins.Fold)
+                 [ Eval.List [ num "1"; num "2" ]; num "0"; Eval.Builtin Duetto.Builtins.Add ]));
+          runtime "map preserves element order"
+            "answer = map([\"a\", \"b\"], x -> \"pre\" ++ x)" "answer" "[\"prea\", \"preb\"]";
+          runtime "map changes element type"
+            "answer = map(['a, 'b], x -> case x { 'a -> 1, 'b -> 2 })" "answer" "[1, 2]";
+          runtime "map empty list"
+            "answer = map([], x -> x + 1)" "answer" "[]";
+          runtime "map accepts a primitive callback"
+            "answer = map([[], [1, 2]], length)" "answer" "[0, 2]";
+          runtime "map accepts a zero-parameter callback on unit values"
+            "f = () -> \"unit\", answer = map([{}, {}], f)" "answer" "[\"unit\", \"unit\"]";
+          runtime "closures produced by map retain distinct callback invocations"
+            "records = map([1, 2], n -> { get: () -> n }), answer = map(records, r -> r.get())"
+            "answer" "[1, 2]";
+          runtime "nested map calls"
+            "answer = map([[1, 2], []], xs -> map(xs, x -> x * 2))" "answer" "[[2, 4], []]";
+          runtime "filter keeps whole records in order"
+            "answer = filter([{ keep: 'true, n: 1 }, { keep: 'false, n: 2 }, { keep: 'true, n: 3 }], x -> x.keep)"
+            "answer" "[{keep: 'true, n: 1}, {keep: 'true, n: 3}]";
+          runtime "filter empty list"
+            "answer = filter([], x -> 'true)" "answer" "[]";
+          runtime "filter keeps every element"
+            "answer = filter([1, 2], x -> 'true)" "answer" "[1, 2]";
+          runtime "filter removes every element"
+            "answer = filter([1, 2], x -> 'false)" "answer" "[]";
+          runtime "filter can use its label argument as the predicate result"
+            "answer = filter(['false, 'true, 'false, 'true], x -> x)" "answer" "['true, 'true]";
+          runtime "filter callbacks retain their defining invocation"
+            "make = keep -> x -> keep, yes = make('true), no = make('false), answer = [filter([1], yes), filter([2], no)]"
+            "answer" "[[1], []]";
+          runtime "filter accepts a zero-parameter predicate on unit values"
+            "f = () -> 'true, answer = filter([{}], f)" "answer" "[{}]";
+        ] );
+      ( "label case",
+        [
+          runtime "case selects the matching label rather than the first branch"
+            "answer = case 'b { 'a -> 1, 'b -> 2 }" "answer" "2";
+          runtime "case evaluates its scrutinee"
+            "pick = () -> 'right, answer = case pick() { 'left -> 1, 'right -> 2 }" "answer" "2";
+          runtime "an unselected recursive branch is not evaluated"
+            "loop = () -> 1 + loop(), choose = tag -> case tag { 'stop -> 2, 'go -> loop() }, answer = choose('stop)"
+            "answer" "2";
+          runtime "a selected branch initializes its block"
+            "choose = tag -> case tag { 'left -> { text = \"L\", <<text }, 'right -> \"R\" }, answer = choose('left)"
+            "answer" "\"L\"";
+          runtime "an unselected block's initializers are not evaluated"
+            "loop = () -> 1 + loop(), answer = case 'yes { 'yes -> 2, 'no -> { n = loop(), <<n } }"
+            "answer" "2";
+          runtime "closures returned by case retain the current invocation"
+            "make = (tag, n) -> case tag { 'left -> () -> n, 'right -> () -> 0 }, a = make('left, 1), b = make('left, 2), answer = [a(), b()]"
+            "answer" "[1, 2]";
+          runtime "self recursion terminates through label transitions"
+            "f = tag -> case tag { 'go -> f('stop), 'stop -> 2 }, answer = f('go)"
+            "answer" "2";
+          runtime "mutual recursion terminates through label transitions"
+            "f = tag -> case tag { 'go -> g('go), 'stop -> 1 }, g = tag -> case tag { 'go -> f('stop), 'stop -> 2 }, answer = f('go)"
+            "answer" "1";
+        ] );
+      ( "evaluation order",
+        (* Checked sources, deliberately staged before their computed
+           bindings are ready. The first premature read makes execution
+           order observable without adding effects or native callbacks. *)
+        [
+          test "call callee is evaluated before arguments" (fun () ->
+            let program = checked_program "id = x -> x,\nf = id,\nx = 1,\nanswer = f(x)" in
+            let env = Eval.enter_scope program Eval.Env.empty program.core.bindings in
+            internal_error "Eval: binding 'f#1' at :2:1 is read before initialization"
+              (fun () -> Eval.expr program env (binding program "answer").value));
+          test "arguments are evaluated left to right" (fun () ->
+            let program = checked_program "f = (a, b) -> a,\nx = 1,\ny = 2,\nanswer = f(x, y)" in
+            let env = Eval.enter_scope program Eval.Env.empty program.core.bindings in
+            internal_error "Eval: binding 'x#1' at :2:1 is read before initialization"
+              (fun () -> Eval.expr program env (binding program "answer").value));
+          test "list items are evaluated left to right" (fun () ->
+            let program = checked_program "x = 1,\ny = 2,\nanswer = [x, y]" in
+            let env = Eval.enter_scope program Eval.Env.empty program.core.bindings in
+            internal_error "Eval: binding 'x#0' at :1:1 is read before initialization"
+              (fun () -> Eval.expr program env (binding program "answer").value));
+        ]
+        @ List.map
+            (fun builtin ->
+              test (Duetto.Builtins.to_string builtin ^ " calls callbacks left to right") (fun () ->
+                let params = match builtin with Duetto.Builtins.Fold -> "(acc, tag)" | _ -> "tag" in
+                let program = checked_program
+                    ("read = " ^ params ^ " -> case tag { 'a -> x, 'b -> y },\nx = 'true,\ny = 'false")
+                in
+                let env = Eval.enter_scope program Eval.Env.empty program.core.bindings in
+                let callback = Eval.Env.find env (binding program "read").var in
+                let items = Eval.List [ Eval.Label "a"; Eval.Label "b" ] in
+                let args = match builtin with
+                  | Duetto.Builtins.Fold -> [ items; Eval.Label "true"; callback ]
+                  | _ -> [ items; callback ]
+                in
+                internal_error "Eval: binding 'x#1' at :2:1 is read before initialization"
+                  (fun () -> Eval.apply (Eval.Builtin builtin) args)))
+            [ Duetto.Builtins.Fold; Duetto.Builtins.Map; Duetto.Builtins.Filter ] );
+      ( "primitive and case invariants",
+        [
+          test "primitive argument mismatch is an internal error" (fun () ->
+            internal_error "Eval: arguments do not match primitive '+'"
+              (fun () -> Eval.apply (Eval.Builtin Duetto.Builtins.Add) [ Eval.Label "bad"; Eval.Label "bad" ]));
+          test "a primitive without arguments still receives unit" (fun () ->
+            internal_error "Eval: arguments do not match primitive 'neg'"
+              (fun () -> Eval.apply (Eval.Builtin Duetto.Builtins.Neg) []));
+          test "filter requires a boolean label" (fun () ->
+            let program, instance = run "predicate = x -> 'maybe" in
+            internal_error "Eval: filter predicate did not return 'true or 'false"
+              (fun () -> Eval.apply (Eval.Builtin Duetto.Builtins.Filter)
+                  [ Eval.List [ Eval.unit ]; lookup program instance "predicate" ]));
+          test "case on a non-label is an internal error" (fun () ->
+            let program, instance = run "choose = x -> case x { 'a -> 1 }" in
+            internal_error "Eval: case at :1:15 has a non-label scrutinee"
+              (fun () -> Eval.apply (lookup program instance "choose") [ Eval.unit ]));
+          test "a missing case branch is an internal error" (fun () ->
+            let program, instance = run "choose = x -> case x { 'a -> 1 }" in
+            internal_error "Eval: case at :1:15 has no branch for 'b"
+              (fun () -> Eval.apply (lookup program instance "choose") [ Eval.Label "b" ]));
+        ] );
     ]

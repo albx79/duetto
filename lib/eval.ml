@@ -177,8 +177,8 @@ let exports env bindings =
          else fields)
        Fields.empty bindings)
 
-(* The remaining operations are added in 9c and 9d. Make incomplete
-   execution explicit while the evaluator is implemented in sub-steps. *)
+(* Equality is added in 9d. Make incomplete execution explicit while the
+   evaluator is implemented in sub-steps. *)
 exception Not_implemented of string
 
 let rec expr program env (e : Core.expr) =
@@ -200,7 +200,13 @@ let rec expr program env (e : Core.expr) =
       (match result with
        | Some result -> expr program env result
        | None -> exports env bindings)
-  | Core.Case _ -> raise (Not_implemented "label case (step 9c)")
+  | Core.Case (scrutinee, branches) ->
+      (match expr program env scrutinee with
+       | Label label ->
+           (match List.assoc_opt label branches with
+            | Some body -> expr program env body
+            | None -> invariant "case at %s has no branch for '%s" (Position.to_string e.loc.start_pos) label)
+       | _ -> invariant "case at %s has a non-label scrutinee" (Position.to_string e.loc.start_pos))
   | Core.Eq _ -> raise (Not_implemented "equality (step 9d)")
 
 and exprs program env = function
@@ -225,8 +231,65 @@ and apply callee args =
         | _ -> invariant "arguments do not match the lambda at %s" (Position.to_string closure.site)
       in
       expr closure.program env closure.body
-  | Builtin _ -> raise (Not_implemented "primitive application (step 9c)")
+  | Builtin builtin -> primitive builtin args
   | _ -> invariant "application of a non-function"
+
+and primitive builtin args =
+  let bad_arguments () = invariant "arguments do not match primitive '%s'" (Builtins.to_string builtin) in
+  let unary operation =
+    match args with
+    | [ Num n ] -> Num (operation n)
+    | _ -> bad_arguments ()
+  in
+  let binary operation =
+    match args with
+    | [ Num a; Num b ] -> Num (operation a b)
+    | _ -> bad_arguments ()
+  in
+  match builtin with
+  | Builtins.Add -> binary Num.add
+  | Builtins.Sub -> binary Num.sub
+  | Builtins.Mul -> binary Num.mul
+  | Builtins.Div -> binary Num.div
+  | Builtins.Mod -> binary Num.rem
+  | Builtins.Neg -> unary Num.neg
+  | Builtins.Concat ->
+      (match args with
+       | [ String a; String b ] -> String (a ^ b)
+       | _ -> bad_arguments ())
+  | Builtins.Length ->
+      (match args with
+       | [ List items ] -> Num (Num.of_ints (List.length items) 1)
+       | _ -> bad_arguments ())
+  | Builtins.Fold ->
+      (match args with
+       | [ List items; initial; callback ] ->
+           List.fold_left (fun acc item -> apply callback [ acc; item ]) initial items
+       | _ -> bad_arguments ())
+  | Builtins.Map ->
+      (match args with
+       | [ List items; callback ] ->
+           let reversed =
+             List.fold_left
+               (fun acc item -> let value = apply callback [ item ] in value :: acc)
+               [] items
+           in
+           List (List.rev reversed)
+       | _ -> bad_arguments ())
+  | Builtins.Filter ->
+      (match args with
+       | [ List items; callback ] ->
+           let reversed =
+             List.fold_left
+               (fun acc item ->
+                 match apply callback [ item ] with
+                 | Label "true" -> item :: acc
+                 | Label "false" -> acc
+                 | _ -> invariant "filter predicate did not return 'true or 'false")
+               [] items
+           in
+           List (List.rev reversed)
+       | _ -> bad_arguments ())
 
 and initialize_binding program env (binding : Core.binding) =
   match binding.value.node with
