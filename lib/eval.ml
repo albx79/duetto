@@ -177,45 +177,74 @@ let exports env bindings =
          else fields)
        Fields.empty bindings)
 
-(* Equality is added in 9d. Make incomplete execution explicit while the
-   evaluator is implemented in sub-steps. *)
-exception Not_implemented of string
+(* Compare runtime values, never whole lexical environments. Captures
+   have a canonical order for each lambda site; their values are read only
+   when two closures from that site are compared. Initialization checking
+   ensures these comparisons cannot re-enter a recursive sibling group. *)
+let rec equal_value a b =
+  match a, b with
+  | Num a, Num b -> Num.equal a b
+  | String a, String b | Label a, Label b -> String.equal a b
+  | List a, List b -> equal_values a b
+  | Record a, Record b -> Fields.equal equal_value a b
+  | Builtin a, Builtin b -> a = b
+  | Opaque a, Opaque b -> a.namespace = b.namespace && a.member = b.member
+  | Closure a, Closure b -> a.site = b.site && equal_captures a.captures b.captures
+  | _ -> false
 
-let rec expr program env (e : Core.expr) =
+and equal_values a b =
+  match a, b with
+  | [], [] -> true
+  | a :: rest_a, b :: rest_b -> equal_value a b && equal_values rest_a rest_b
+  | _ -> false
+
+and equal_captures a b =
+  match a, b with
+  | [], [] -> true
+  | a :: rest_a, b :: rest_b ->
+      let a = Env.read a in
+      let b = Env.read b in
+      equal_value a b && equal_captures rest_a rest_b
+  | _ -> false
+
+let rec eval_expr program env (e : Core.expr) =
   match e.node with
   | Core.Num n -> Num (Num.of_string n)
   | Core.String s -> String s
   | Core.Label label -> Label label
   | Core.Var var | Core.Field var -> Env.find env var
   | Core.Builtin builtin -> Builtin builtin
-  | Core.List items -> List (exprs program env items)
-  | Core.Proj (receiver, name) -> field (expr program env receiver) name
+  | Core.List items -> List (eval_exprs program env items)
+  | Core.Proj (receiver, name) -> field (eval_expr program env receiver) name
   | Core.Lambda _ -> make_closure program env e
   | Core.Apply (callee, args) ->
-      let callee = expr program env callee in
-      let args = exprs program env args in
-      apply callee args
+      let callee = eval_expr program env callee in
+      let args = eval_exprs program env args in
+      apply_value callee args
   | Core.Struct { bindings; result } ->
-      let env = initialize_bindings program env bindings in
+      let env = initialize_scope program env bindings in
       (match result with
-       | Some result -> expr program env result
+       | Some result -> eval_expr program env result
        | None -> exports env bindings)
   | Core.Case (scrutinee, branches) ->
-      (match expr program env scrutinee with
+      (match eval_expr program env scrutinee with
        | Label label ->
            (match List.assoc_opt label branches with
-            | Some body -> expr program env body
+            | Some body -> eval_expr program env body
             | None -> invariant "case at %s has no branch for '%s" (Position.to_string e.loc.start_pos) label)
        | _ -> invariant "case at %s has a non-label scrutinee" (Position.to_string e.loc.start_pos))
-  | Core.Eq _ -> raise (Not_implemented "equality (step 9d)")
+  | Core.Eq (a, b) ->
+      let a = eval_expr program env a in
+      let b = eval_expr program env b in
+      Label (if equal_value a b then "true" else "false")
 
-and exprs program env = function
+and eval_exprs program env = function
   | [] -> []
   | item :: rest ->
-      let value = expr program env item in
-      value :: exprs program env rest
+      let value = eval_expr program env item in
+      value :: eval_exprs program env rest
 
-and apply callee args =
+and apply_value callee args =
   (* No arguments means one {} argument, including when a unary function
      is called as f(). A syntactic () lambda accepts and ignores {}. *)
   let args = match args with [] -> [ unit ] | _ -> args in
@@ -230,11 +259,11 @@ and apply callee args =
             env
         | _ -> invariant "arguments do not match the lambda at %s" (Position.to_string closure.site)
       in
-      expr closure.program env closure.body
-  | Builtin builtin -> primitive builtin args
+      eval_expr closure.program env closure.body
+  | Builtin builtin -> eval_primitive builtin args
   | _ -> invariant "application of a non-function"
 
-and primitive builtin args =
+and eval_primitive builtin args =
   let bad_arguments () = invariant "arguments do not match primitive '%s'" (Builtins.to_string builtin) in
   let unary operation =
     match args with
@@ -264,14 +293,14 @@ and primitive builtin args =
   | Builtins.Fold ->
       (match args with
        | [ List items; initial; callback ] ->
-           List.fold_left (fun acc item -> apply callback [ acc; item ]) initial items
+           List.fold_left (fun acc item -> apply_value callback [ acc; item ]) initial items
        | _ -> bad_arguments ())
   | Builtins.Map ->
       (match args with
        | [ List items; callback ] ->
            let reversed =
              List.fold_left
-               (fun acc item -> let value = apply callback [ item ] in value :: acc)
+               (fun acc item -> let value = apply_value callback [ item ] in value :: acc)
                [] items
            in
            List (List.rev reversed)
@@ -282,7 +311,7 @@ and primitive builtin args =
            let reversed =
              List.fold_left
                (fun acc item ->
-                 match apply callback [ item ] with
+                 match apply_value callback [ item ] with
                  | Label "true" -> item :: acc
                  | Label "false" -> acc
                  | _ -> invariant "filter predicate did not return 'true or 'false")
@@ -291,17 +320,55 @@ and primitive builtin args =
            List (List.rev reversed)
        | _ -> bad_arguments ())
 
-and initialize_binding program env (binding : Core.binding) =
+and initialize_value program env (binding : Core.binding) =
   match binding.value.node with
   | Core.Lambda _ -> () (* Already installed on entering the scope. *)
   | _ ->
-      let value = expr program env binding.value in
+      let value = eval_expr program env binding.value in
       Env.initialize env binding.var value
 
-and initialize_bindings program outer bindings =
+and initialize_scope program outer bindings =
   let env = enter_scope program outer bindings in
-  List.iter (initialize_binding program env) bindings;
+  List.iter (initialize_value program env) bindings;
   env
+
+(* Protect public evaluation entries once. Recursive calls use the raw
+   interpreter below these boundaries, preserving tail calls and letting
+   an overflow unwind before constructing its diagnostic. Positions refer
+   to the expression or call the client requested, not an arbitrary frame
+   where the host stack happened to run out. *)
+let with_stack_error ?position f =
+  try f () with
+  | Stack_overflow -> raise (Diagnostic.Error (Diagnostic.Runtime_stack_overflow { position }))
+
+let equal ?at a b = with_stack_error ?position:at (fun () -> equal_value a b)
+
+let expr program env (e : Core.expr) =
+  with_stack_error ~position:e.loc.start_pos (fun () -> eval_expr program env e)
+
+let apply ?at callee args =
+  let position =
+    match at, callee with
+    | Some position, _ -> Some position
+    | None, Closure closure -> Some closure.site
+    | None, _ -> None
+  in
+  with_stack_error ?position (fun () -> apply_value callee args)
+
+let primitive ?at builtin args = apply ?at (Builtin builtin) args
+
+let initialize_binding program env (binding : Core.binding) =
+  with_stack_error ~position:binding.value.loc.start_pos
+    (fun () -> initialize_value program env binding)
+
+let initialize_bindings program outer bindings =
+  let position =
+    match bindings with [] -> None | (binding : Core.binding) :: _ -> Some binding.var.loc.start_pos
+  in
+  with_stack_error ?position (fun () ->
+    let env = enter_scope program outer bindings in
+    List.iter (initialize_binding program env) bindings;
+    env)
 
 type instance = {
   env : environment;
@@ -309,5 +376,6 @@ type instance = {
 }
 
 let file program =
-  let env = initialize_bindings program Env.empty program.core.bindings in
-  { env; exports = exports env program.core.bindings }
+  with_stack_error (fun () ->
+    let env = initialize_bindings program Env.empty program.core.bindings in
+    { env; exports = exports env program.core.bindings })

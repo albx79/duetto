@@ -47,9 +47,10 @@ The parser is complete for the syntax in the design draft. The evaluator in
 replaced. The checker validates initialization order, then implements the
 formal core's typing rules: it extracts every field's signature from the
 specs, re-checks the specs against the signatures, and checks the
-implementations, with `duetto-check` as its command. Running specs, and the
-language beyond the formal core, remain; see [`NEXT_STEPS.md`](NEXT_STEPS.md)
-and the roadmap below.
+implementations, with `duetto-check` as its command. The library's core
+evaluator runs checked programs, including structural equality and function
+identity. Running specs, and the language beyond the formal core, remain;
+see [`NEXT_STEPS.md`](NEXT_STEPS.md) and the roadmap below.
 
 ## Building and testing
 
@@ -169,7 +170,8 @@ formal core's test cases, accepted (A) and rejected (R), are test cases in
 5. **Checking.** Check each implementation against its extracted signature,
    and re-check the specs (formal core, section 7).
 
-The initialization-order check is also complete and runs before typing.
-Next come evaluation and running specs over the formal core. Later language
-extensions include struct unions (formal core, section 9.3), whose cases
-U1 to U5 are already written down.
+The initialization-order check is also complete and runs before typing,
+and the core evaluator preserves structural equality and function identity.
+Next comes running specs over generated values. Later language extensions
+include struct unions (formal core, section 9.3), whose cases U1 to U5 are
+already written down.

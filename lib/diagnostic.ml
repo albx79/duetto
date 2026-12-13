@@ -309,6 +309,10 @@ type error =
       conflict: extraction_conflict;
     }
 
+  (* Execution (lib/eval.ml). Direct calls from a host may have no source
+     expression; expression evaluation always supplies its entry position. *)
+  | Runtime_stack_overflow of { position: position option }
+
 exception Error of error
 
 type warning =
@@ -693,6 +697,11 @@ let string_of_error = function
       Printf.sprintf "No spec uses '%s', declared at %s" name (string_of_position position)
 
   | Extraction_conflict { name; position = _; conflict } -> string_of_conflict name conflict
+
+  | Runtime_stack_overflow { position = Some position } ->
+      Printf.sprintf "Evaluation at %s ran out of stack" (string_of_position position)
+
+  | Runtime_stack_overflow { position = None } -> "Evaluation ran out of stack"
 
 let string_of_warning = function
   | Repeated_union_member { member; position } ->

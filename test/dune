@@ -59,7 +59,10 @@
 (test
  (name test_eval)
  (modules test_eval)
- (libraries duetto alcotest))
+ (deps ../examples/invoice.duetto)
+ (action
+  (run %{test} --fixtures %{deps}))
+ (libraries duetto alcotest test_support))
 
 (test
  (name test_usage)

@@ -11,8 +11,8 @@ After parsing and lowering, `Check.file` checks initialization order
 5. Re-type every spec against the signatures (step 7).
 6. Infer locals and check fields against their signatures (step 7).
 
-Steps 9 and 10 will evaluate the checked file and run every spec on
-generated values.
+Step 9 evaluates the checked file. Step 10 will run every spec on generated
+values.
 
 ## Status
 
@@ -33,7 +33,7 @@ generated values.
 | 7c | Re-typing specs against signatures (`lib/spec.ml`) | done |
 | 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | done |
 | 8 | The initialization-order check (`lib/init_order.ml`) | done |
-| 9 | Shared dependency analysis and the evaluator, with function identity (`lib/dependency.ml`, `lib/eval.ml`) | 9a-9c done; 9d planned below |
+| 9 | Shared dependency analysis and the evaluator, with function identity (`lib/dependency.ml`, `lib/eval.ml`) | done |
 | 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | planned below |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
@@ -644,8 +644,8 @@ Each sub-step is implemented, tested and reviewed before the next starts.
   signatures without warnings from a file and standard input; a warning
   case retains its standard-error output and successful exit status.
 
-**Step 8 is complete.** The next steps are the core evaluator (9) and
-running specs (10).
+**Step 8 is complete.** The core evaluator (9) is now also complete;
+running specs (10) is next.
 
 ### Tests
 
@@ -773,7 +773,7 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 | 9a (done) | Extract `Dependency`, refactor `Init_order` to consume it, and implement capture metadata in `Eval.Captures` | existing step 8 and pipeline tests; direct and transitive captures, self and mutual recursion, unrelated siblings, file fields, shadowing, anonymous and nested lambdas, and spec lambdas |
 | 9b (done) | Values, lexical environments, fresh slots, closure creation and struct initialization | hoisting, later computed captures, source order, fields versus private locals, blocks, escaping closures and independent invocations |
 | 9c (done) | Expression evaluation, application and every primitive | primitive dispatch and application, string concatenation, unit calls, higher-order calls, list order, empty lists, selected case branches and terminating recursion |
-| 9d | Structural and function equality, runtime diagnostics and integration | section 5.1 examples, distinct lambda sites, equality through lists and records, record field order and hidden fields, primitive and opaque value identity, stack exhaustion, and checked invoice field calls |
+| 9d (done) | Structural and function equality, runtime diagnostics and integration | section 5.1 examples, distinct lambda sites, equality through lists and records, record field order and hidden fields, primitive and opaque value identity, stack exhaustion, and checked invoice field calls |
 
 ### Step 9a: implemented
 
@@ -830,8 +830,8 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 - `Eval.file` returns the initialized private environment and exported
   record without executing specs. `Eval.apply`, `Eval.field` and
   `Env.find` support calls and lookup from the runner. Step 9c completes
-  primitive application and label `case`; equality and stack diagnostics
-  remain for 9d.
+  primitive application and label `case`; step 9d adds equality and stack
+  diagnostics.
 - `test/test_eval.ml` adds 48 tests, for 97 total. Runtime sources pass
   `Check.file` before evaluation. Coverage includes hoisting, computed
   initialization order, later captures, blocks, exported and private
@@ -858,8 +858,8 @@ Each sub-step is implemented, tested and reviewed before the next starts.
   Selected branches use the current lexical environment and can evaluate
   blocks, create closures or make recursive calls. A non-label scrutinee
   or missing branch is an internal invariant failure with the case's
-  source position. Equality is the only expression operation still marked
-  `Eval.Not_implemented`; it and stack diagnostics remain for 9d.
+  source position. Step 9d completes expression evaluation with equality
+  and adds stack diagnostics.
 - `test/test_eval.ml` adds 49 tests, for 146 total. Coverage includes each
   numeric primitive's dispatch, string concatenation, list primitives on
   empty and nonempty lists, accumulator and result types, callback
@@ -873,6 +873,52 @@ Each sub-step is implemented, tested and reviewed before the next starts.
   right, using the existing initialization guards without adding effects.
 - `dune test` and `dune build` pass. Step 9d completes equality, runtime
   diagnostics and invoice integration.
+
+### Step 9d: implemented
+
+- `Eval.equal` compares runtime values explicitly and returns an OCaml
+  boolean; a core `==` evaluates its operands from left to right and
+  returns the Duetto label `'true` or `'false`. Numbers use `Num.equal`,
+  lists compare positionally, and records compare complete field sets and
+  values independently of field order, including fields hidden by an open
+  row. Primitive functions compare by identifier; opaque values compare
+  by namespace and member identity.
+- Closures compare by lambda source site and the values in their
+  designated identity-capture slots, recursively. All captures contribute,
+  including captures reached through siblings and through captured
+  functions. Equality reads these slots at comparison time and never
+  traverses whole lexical environments or uses allocation identity.
+  Recursive sibling groups therefore do not create equality cycles.
+- `Diagnostic.Runtime_stack_overflow` reports stack exhaustion through the
+  existing diagnostic system. Public expression evaluation, function
+  application, equality and binding initialization guard their entry
+  points. The recursive interpreter runs beneath those guards, preserving
+  tail calls. Source context identifies the requested expression or
+  initializer; direct closure application defaults to the lambda's site.
+  `Eval.apply` and `Eval.equal` accept `?at` for a caller-supplied position,
+  while direct host calls without a source can report exhaustion without
+  one. Internal invariant failures retain their existing errors.
+- `test/test_eval.ml` adds 49 tests, for 195 total. They cover structural,
+  function, primitive and opaque equality; the section 5.1 examples;
+  unrelated siblings and uncaptured locals; multiple captures; captures
+  of functions with their own captures; equality through lists, records
+  and open rows; distinct source sites and allocation independence; and operand
+  evaluation order. The pending-operation exception is removed.
+- Seven stack tests cover file initialization, expression evaluation,
+  closure calls, primitive callbacks, direct equality, optional source
+  context, recovery after an overflow and preserved tail recursion.
+  Tests temporarily lower the host stack limit and restore it afterwards,
+  keeping overflow checks small and bounded.
+- The invoice fixture is passed to the evaluator suite by Dune. It is
+  parsed, lowered and checked once, without warnings, then initialized and
+  exercised through every exported field with concrete inputs, including
+  the invoice result, predicate callbacks and recursive overdue payments.
+  No specs are executed by this integration test; that remains step 10.
+- `dune test`, `dune build` and `git diff --check` pass. The README now
+  records the completed core evaluator and the remaining spec runner.
+
+**Step 9 is complete.** Step 10 adds generators, spec execution, reports
+and the `duetto-test` executable.
 
 ### Tests and completion
 

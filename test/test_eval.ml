@@ -29,8 +29,8 @@ let capture_ids (program : Eval.program) (lambda : Core.expr) =
   Captures.find program.captures lambda.loc.start_pos
   |> List.map (fun (v : Core.var) -> v.id)
 
-let checked_program source =
-  let core = lower source in
+let checked_program ?filename source =
+  let core = lower ?filename source in
   ignore (Duetto.Check.file core);
   Eval.prepare core
 
@@ -70,8 +70,75 @@ let internal_error expected f =
   | _ -> Alcotest.fail "expected an internal invariant failure"
   | exception Invalid_argument message -> Alcotest.(check string) "internal error" expected message
 
+let with_small_stack f =
+  let saved = Gc.get () in
+  Fun.protect ~finally:(fun () -> Gc.set saved)
+    (fun () -> Gc.set { saved with stack_limit = 32768 }; f ())
+
+let stack_error expected f =
+  with_small_stack (fun () ->
+    match f () with
+    | _ -> Alcotest.fail "expected a stack exhaustion diagnostic"
+    | exception Duetto.Diagnostic.Error (Duetto.Diagnostic.Runtime_stack_overflow _ as error) ->
+        Alcotest.(check string) "diagnostic" expected (Duetto.Diagnostic.string_of_error error)
+    | exception Duetto.Diagnostic.Error error ->
+        Alcotest.failf "unexpected diagnostic: %s" (Duetto.Diagnostic.string_of_error error)
+    | exception Stack_overflow -> Alcotest.fail "uncaught Stack_overflow")
+
+let invoice path =
+  test path (fun () ->
+    let channel = open_in_bin path in
+    let source = Fun.protect ~finally:(fun () -> close_in_noerr channel)
+        (fun () -> really_input_string channel (in_channel_length channel))
+    in
+    let lexbuf = Lexing.from_string source in
+    Lexing.set_filename lexbuf path;
+    let core, lowering_warnings = Duetto.Lower.file (Duetto.Parse.parse lexbuf) in
+    let checked = Duetto.Check.file core in
+    Alcotest.(check (list string)) "warnings" []
+      (List.map Duetto.Diagnostic.string_of_warning (lowering_warnings @ checked.warnings));
+    let instance = Eval.file (Eval.prepare core) in
+    let call name args expected =
+      let value = Eval.apply (Eval.field instance.exports name) args in
+      Alcotest.(check string) name expected (value_text value)
+    in
+    let num n = Eval.Num (Duetto.Num.of_string n) in
+    let label l = Eval.Label l in
+    let record fields = Eval.Record
+        (List.fold_left (fun fields (name, value) -> Eval.Fields.add name value fields) Eval.Fields.empty fields)
+    in
+    let item name price quantity = record
+        [ "name", Eval.String name; "price", num price; "quantity", num quantity ]
+    in
+    let items = Eval.List [ item "pen" "1.5" "4"; item "notebook" "3" "2" ] in
+    (match instance.exports with
+     | Eval.Record fields ->
+         Alcotest.(check (list string)) "public fields"
+           [ "count_where"; "discount_rate"; "heading"; "invoice"; "line_total"; "names";
+             "overdue"; "shipping"; "ships_free"; "split"; "subtotal"; "tax" ]
+           (List.map fst (Eval.Fields.bindings fields))
+     | _ -> Alcotest.fail "expected a file record");
+    call "discount_rate" [ label "member" ] "0.1";
+    call "line_total" [ item "pen" "1.5" "4" ] "6";
+    call "subtotal" [ items ] "12";
+    call "subtotal" [ Eval.List [] ] "0";
+    call "tax" [ num "100" ] "22";
+    call "ships_free" [ label "staff" ] "'true";
+    call "ships_free" [ label "member" ] "'false";
+    call "shipping" [ label "member" ] "4.9";
+    call "shipping" [ label "staff" ] "0";
+    call "invoice" [ items; label "member" ]
+      "{delivery: 4.9, discount: 1.2, net: 12, total: 18.076, vat: 2.376}";
+    call "heading" [ record [ "name", Eval.String "Ada"; "id", num "1" ] ] "\"Invoice for Ada\"";
+    call "names" [ items ] "[\"pen\", \"notebook\"]";
+    call "count_where"
+      [ Eval.List [ label "staff"; label "member"; label "staff" ]; Eval.field instance.exports "ships_free" ] "2";
+    call "overdue" [ num "100"; num "2" ] "104.04";
+    call "split" [ num "1000"; num "3" ] "{each: 333, extra: 1}")
+
 let () =
-  Alcotest.run "eval"
+  let examples, argv = Test_support.Fixture_args.arguments () in
+  Alcotest.run ~argv "eval"
     [
       ( "direct captures",
         [
@@ -584,4 +651,206 @@ let () =
             internal_error "Eval: case at :1:15 has no branch for 'b"
               (fun () -> Eval.apply (lookup program instance "choose") [ Eval.Label "b" ]));
         ] );
+      ( "structural equality",
+        [
+          runtime "numbers compare by value"
+            "answer = [1 == 1, 1 == 2]" "answer" "['true, 'false]";
+          runtime "bottom uses wheel equality"
+            "answer = (0 / 0) == (0 / 0)" "answer" "'true";
+          runtime "strings compare by value"
+            "answer = [\"same\" == \"same\", \"left\" == \"right\"]" "answer" "['true, 'false]";
+          runtime "labels compare by value"
+            "answer = ['a == 'a, 'a == 'b]" "answer" "['true, 'false]";
+          runtime "list length, order and elements matter"
+            "answer = [[] == [], [1, 2] == [1, 2], [1] == [1, 2], [1, 2] == [2, 1], [1, 2] == [1, 3]]"
+            "answer" "['true, 'true, 'false, 'false, 'false]";
+          runtime "record field order is irrelevant"
+            "answer = { a: 1, b: \"s\" } == { b: \"s\", a: 1 }" "answer" "'true";
+          runtime "record field values matter"
+            "answer = { a: 1 } == { a: 2 }" "answer" "'false";
+          runtime "empty records are equal" "answer = {} == {}" "answer" "'true";
+          runtime "nested data compares recursively"
+            "answer = [{ a: [1, 2], b: {} }] == [{ b: {}, a: [1, 2] }]" "answer" "'true";
+          runtime "equality includes fields hidden by an open row"
+            "same = (a, b) -> { id = a.id, <<a == b }, answer = [same({ id: 1, hidden: 2 }, { id: 1, hidden: 2 }), same({ id: 1, hidden: 2 }, { id: 1, hidden: 3 })]"
+            "answer" "['true, 'false]";
+          runtime "equality results can control a case"
+            "choose = (a, b) -> case a == b { 'true -> \"same\", 'false -> \"different\" }, answer = [choose(1, 1), choose(1, 2)]"
+            "answer" "[\"same\", \"different\"]";
+          runtime "equality works inside a list callback"
+            "answer = filter([1, 2, 1], x -> x == 1)" "answer" "[1, 1]";
+          test "record field sets must match" (fun () ->
+            let record fields = Eval.Record
+                (List.fold_left (fun fields (name, value) -> Eval.Fields.add name value fields) Eval.Fields.empty fields)
+            in
+            Alcotest.(check bool) "extra field" false (Eval.equal Eval.unit (record [ "a", Eval.unit ]));
+            Alcotest.(check bool) "different name" false
+              (Eval.equal (record [ "a", Eval.unit ]) (record [ "b", Eval.unit ])));
+          test "different runtime value kinds compare unequal" (fun () ->
+            List.iter (fun (a, b) -> Alcotest.(check bool) "different kinds" false (Eval.equal a b))
+              [ Eval.Label "true", Eval.String "true"; Eval.List [], Eval.unit;
+                Eval.Num (Duetto.Num.of_string "1"), Eval.String "1" ]);
+        ] );
+      ( "function equality",
+        [
+          runtime "a closure equals itself" "f = x -> x, answer = f == f" "answer" "'true";
+          runtime "identical lambda text at different sites is different"
+            "f = x -> x, g = x -> x, answer = f == g" "answer" "'false";
+          runtime "eta expansion changes identity"
+            "f = x -> x, g = x -> f(x), answer = f == g" "answer" "'false";
+          runtime "section 5.1: rebuilt adders"
+            "adder = n -> x -> x + n, answer = [adder(1) == adder(1), adder(1) == adder(2)]"
+            "answer" "['true, 'false]";
+          runtime "section 5.1: captures reached through a sibling"
+            "make = n -> { even = k -> case k == 0 { 'true -> 'true, 'false -> odd(k - 1) }, odd = k -> case k == n { 'true -> 'false, 'false -> even(k - 1) }, <<even }, answer = [make(1) == make(1), make(1) == make(2)]"
+            "answer" "['true, 'false]";
+          runtime "section 5.1: unrelated siblings do not affect identity"
+            "make = n -> { id = x -> x, scale = y -> y * n, <<id }, answer = make(1) == make(2)"
+            "answer" "'true";
+          runtime "uncaptured locals in the same environment are ignored"
+            "make = n -> { other = n, id = x -> x, <<id }, answer = make(1) == make(2)"
+            "answer" "'true";
+          runtime "mutually recursive closures compare without traversing their environments"
+            "f = x -> g(x), g = x -> f(x), answer = [f == f, g == g, f == g]"
+            "answer" "['true, 'true, 'false]";
+          runtime "captures are read after computed initialization"
+            "f = () -> later, later = 1, answer = f == f" "answer" "'true";
+          runtime "captured records compare structurally"
+            "make = r -> () -> r, answer = [make({ a: 1, b: 2 }) == make({ b: 2, a: 1 }), make({ a: 1, b: 2 }) == make({ b: 3, a: 1 })]"
+            "answer" "['true, 'false]";
+          runtime "captured functions compare recursively"
+            "wrap = f -> x -> f(x), id = x -> x, other = x -> x, answer = [wrap(id) == wrap(id), wrap(id) == wrap(other)]"
+            "answer" "['true, 'false]";
+          runtime "every capture contributes to identity"
+            "make = (a, b) -> () -> [a, b], answer = [make(1, 2) == make(1, 2), make(1, 2) == make(1, 3), make(1, 2) == make(2, 1)]"
+            "answer" "['true, 'false, 'false]";
+          runtime "captured functions include their own captures"
+            "wrap = f -> () -> f(), make = n -> () -> n, answer = [wrap(make(1)) == wrap(make(1)), wrap(make(1)) == wrap(make(2))]"
+            "answer" "['true, 'false]";
+          runtime "lists of closures compare by function identity"
+            "make = n -> () -> n, answer = [[make(1), make(2)] == [make(1), make(2)], [make(1), make(2)] == [make(2), make(1)]]"
+            "answer" "['true, 'false]";
+          runtime "records of closures compare by function identity"
+            "make = n -> { get: () -> n }, answer = [make(1) == make(1), make(1) == make(2)]"
+            "answer" "['true, 'false]";
+          runtime "primitive identity survives aliases"
+            "alias = length, answer = length == alias" "answer" "'true";
+          runtime "a primitive differs from a wrapper lambda"
+            "wrapper = xs -> length(xs), answer = length == wrapper" "answer" "'false";
+          test "different primitives compare unequal" (fun () ->
+            Alcotest.(check bool) "primitive identifiers" false
+              (Eval.equal (Eval.Builtin Duetto.Builtins.Add) (Eval.Builtin Duetto.Builtins.Sub)));
+          test "function identity is independent of file initialization allocation" (fun () ->
+            let program = checked_program "n = 1, get = () -> n" in
+            let a = Eval.file program and b = Eval.file program in
+            Alcotest.(check bool) "rebuilt closures" true
+              (Eval.equal (lookup program a "get") (lookup program b "get")));
+          test "function identity is independent of preparation allocation" (fun () ->
+            let source = "n = 1, get = () -> n" in
+            let a_program, a = run source and b_program, b = run source in
+            Alcotest.(check bool) "replayed source" true
+              (Eval.equal (lookup a_program a "get") (lookup b_program b "get")));
+          test "filenames distinguish sites with the same coordinates" (fun () ->
+            let a = Eval.file (checked_program ~filename:"a.duetto" "f = x -> x") in
+            let b = Eval.file (checked_program ~filename:"b.duetto" "f = x -> x") in
+            let closure (instance : Eval.instance) = match Eval.Vars.bindings instance.env with
+              | [ _, slot ] -> Eval.Env.read slot
+              | _ -> Alcotest.fail "expected one file binding"
+            in
+            Alcotest.(check bool) "different files" false (Eval.equal (closure a) (closure b)));
+          test "equality reads designated captures rather than short-circuiting on allocation" (fun () ->
+            let program = checked_program "f = () -> x,\nx = 1" in
+            let env = Eval.enter_scope program Eval.Env.empty program.core.bindings in
+            let f = Eval.Env.find env (binding program "f").var in
+            internal_error "Eval: binding 'x#1' at :2:1 is read before initialization"
+              (fun () -> Eval.equal f f);
+            Eval.initialize_binding program env (binding program "x");
+            Alcotest.(check bool) "initialized capture" true (Eval.equal f f));
+        ] );
+      ( "opaque equality",
+        [
+          test "namespace and member both determine identity" (fun () ->
+            let opaque namespace member = Eval.Opaque { namespace; member } in
+            Alcotest.(check bool) "same token" true (Eval.equal (opaque 1 2) (opaque 1 2));
+            Alcotest.(check bool) "different member" false (Eval.equal (opaque 1 2) (opaque 1 3));
+            Alcotest.(check bool) "different namespace" false (Eval.equal (opaque 1 2) (opaque 2 2)));
+          test "polymorphic equality handles token collisions" (fun () ->
+            let program, instance = run "same = (a, b) -> a == b" in
+            let same = lookup program instance "same" in
+            let opaque member = Eval.Opaque { namespace = 1; member } in
+            check_value "'true" (Eval.apply same [ opaque 0; opaque 0 ]);
+            check_value "'false" (Eval.apply same [ opaque 0; opaque 1 ]));
+          test "opaque values participate in closure identity" (fun () ->
+            let program, instance = run "make = x -> () -> x" in
+            let make = lookup program instance "make" in
+            let closure member = Eval.apply make [ Eval.Opaque { namespace = 1; member } ] in
+            Alcotest.(check bool) "same abstract capture" true (Eval.equal (closure 0) (closure 0));
+            Alcotest.(check bool) "different abstract capture" false (Eval.equal (closure 0) (closure 1)));
+        ] );
+      ( "equality evaluation order",
+        [
+          test "equality evaluates its left operand first" (fun () ->
+            let program = checked_program "x = 1,\ny = 2,\nanswer = x == y" in
+            let env = Eval.enter_scope program Eval.Env.empty program.core.bindings in
+            internal_error "Eval: binding 'x#0' at :1:1 is read before initialization"
+              (fun () -> Eval.expr program env (binding program "answer").value));
+          test "equality evaluates its right operand" (fun () ->
+            let program = checked_program "x = 1,\ny = 2,\nanswer = x == y" in
+            let env = Eval.enter_scope program Eval.Env.empty program.core.bindings in
+            Eval.initialize_binding program env (binding program "x");
+            internal_error "Eval: binding 'y#1' at :2:1 is read before initialization"
+              (fun () -> Eval.expr program env (binding program "answer").value));
+        ] );
+      ( "stack diagnostics",
+        [
+          test "file initialization identifies the overflowing initializer" (fun () ->
+            let core = lower ~filename:"stack.duetto" "loop = () -> 1 + loop(),\nanswer = loop()" in
+            ignore (Duetto.Check.file core);
+            let program = Eval.prepare core in
+            stack_error "Evaluation at stack.duetto:2:10 ran out of stack" (fun () -> Eval.file program));
+          test "expression evaluation identifies its entry expression" (fun () ->
+            let core = lower ~filename:"stack.duetto" "loop = () -> 1 + loop(),\nprobe = () -> loop()" in
+            ignore (Duetto.Check.file core);
+            let program = Eval.prepare core in
+            let instance = Eval.file program in
+            match (binding program "probe").value.node with
+            | Core.Lambda (_, body) ->
+                stack_error "Evaluation at stack.duetto:2:15 ran out of stack"
+                  (fun () -> Eval.expr program instance.env body)
+            | _ -> Alcotest.fail "expected a probe lambda");
+          test "direct closure application identifies the lambda site" (fun () ->
+            let core = lower ~filename:"stack.duetto" "loop = () -> 1 + loop(), id = x -> x" in
+            ignore (Duetto.Check.file core);
+            let program = Eval.prepare core in
+            let instance = Eval.file program in
+            stack_error "Evaluation at stack.duetto:1:8 ran out of stack"
+              (fun () -> Eval.apply (lookup program instance "loop") []);
+            check_value "2" (Eval.apply (lookup program instance "id") [ Eval.Num (Duetto.Num.of_string "2") ]));
+          test "primitive callbacks report a caller-supplied source position" (fun () ->
+            let program, instance = run "loop = x -> 1 + loop(x)" in
+            let at = { Duetto.Position.filename = "caller.duetto"; line = 3; column = 5 } in
+            stack_error "Evaluation at caller.duetto:3:5 ran out of stack"
+              (fun () -> Eval.apply ~at (Eval.Builtin Duetto.Builtins.Map)
+                  [ Eval.List [ Eval.unit ]; lookup program instance "loop" ]));
+          test "direct primitive calls may have no source expression" (fun () ->
+            let program, instance = run "loop = x -> 1 + loop(x)" in
+            stack_error "Evaluation ran out of stack"
+              (fun () -> Eval.apply (Eval.Builtin Duetto.Builtins.Map)
+                  [ Eval.List [ Eval.unit ]; lookup program instance "loop" ]));
+          test "direct equality reports exhaustion with the supplied context" (fun () ->
+            let rec nested n value = if n = 0 then value else nested (n - 1) (Eval.List [ value ]) in
+            let a = nested 50000 Eval.unit and b = nested 50000 Eval.unit in
+            let at = { Duetto.Position.filename = "compare.duetto"; line = 2; column = 3 } in
+            stack_error "Evaluation at compare.duetto:2:3 ran out of stack" (fun () -> Eval.equal ~at a b));
+          test "entry guards preserve tail recursion" (fun () ->
+            let program, instance = run
+                "count = n -> case n == 0 { 'true -> 0, 'false -> count(n - 1) }"
+            in
+            with_small_stack (fun () ->
+              check_value "0" (Eval.apply (lookup program instance "count") [ Eval.Num (Duetto.Num.of_string "10000") ])));
+        ] );
+      ( "examples",
+        match examples with
+        | [] -> [ test "invoice fixture supplied" (fun () -> Alcotest.fail "no invoice fixture was passed") ]
+        | paths -> List.map invoice paths );
     ]
