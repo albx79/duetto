@@ -945,11 +945,10 @@ and the `duetto-test` executable.
 
 ## Step 10: running specs (`lib/run.ml`, `duetto-test`)
 
-**Proposed implementation plan, reconstructed on December 13, 2026.** The
-earlier request survives in local session history, but its response text
-could not be recovered. The generator table and confirmed decisions below
-were already present in this file. The additional architecture and edge-case
-policies here are proposals for review before implementation.
+**Implementation plan** 
+Sub-step 10a implements the nested-module
+architecture and preparation/generation policies below. Execution, reporting
+and command integration remain for sub-steps 10b to 10d.
 
 **Goal:** check a file, initialize it once, execute every spec with concrete
 generated values, and report a deterministic, replayable result.
@@ -1115,10 +1114,43 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 
 | Sub-step | Content | Tested by |
 | --- | --- | --- |
-| 10a | `Run.Random`, spec preparation and `Run.Generator`, including opaque pools, rows and uninhabited types | fixed random vectors; seed replay; every generator-table row; nested and shared variables/rows; complete lacks sets; `Never` cases |
+| **10a — complete** | `Run.Random`, spec preparation and `Run.Generator`, including opaque pools, rows and uninhabited types | fixed random vectors; seed replay; every generator-table row; nested and shared variables/rows; complete lacks sets; `Never` cases |
 | 10b | Case execution and structured results, reusing evaluator scope operations | checked passing/failing specs; one versus 100 cases; source order; helper hoisting and captures; fresh case slots; first-failure stopping; continuation to later specs; generation/runtime errors |
 | 10c | `Run.Report`, exact concrete-value rendering and stable token names | exact passing and failing report text; filename/ensure positions; case and seed; complete generated inputs; strings, fractions, hidden fields and token collisions; reproducible output |
 | 10d | `Run.source`, `duetto-test`, Dune integration and documentation | command output and exit statuses; flags, stdin, missing files and diagnostics; warning order; invoice acceptance; full existing suite |
+
+### Sub-step 10a implementation
+
+- Added `lib/run.ml` and its interface. `Run.prepare_spec` retains each
+  checked core spec, its source-ordered `some` bindings, its one/100 case
+  quota, and variable/row metadata. Row lacks sets come from `Spec.row_lacks`
+  and include nested and later occurrences.
+- `Run.Random` implements SplitMix64 with `Int64` arithmetic and unbiased
+  rejection draws over 63 bits. With finalizer `M` and increment
+  `G = 0x9e3779b97f4a7c15`, spec index `i` and case number `c` start at
+  `M(M(seed + G * (i + 1)) + G * c)`, with 64-bit wraparound. The default
+  seed is `0L`; streams do not consume a shared master generator.
+- `Run.Generator` uses the table above, the string alphabet `abc`, and
+  source/type/list traversal order. Record fields are generated in their
+  type's order, followed by extra fields in ascending numeric suffix order
+  (`extra_0`, `extra_1`, ...), skipping the complete lacks set. The stored
+  record uses `Eval.Fields`' deterministic lexical order.
+- A run-owned namespace allocator separates all three-member opaque pools
+  across variables, row fields, cases and specs. Each fresh case lazily
+  memoizes row names and field pools, sampling their values separately for
+  each record. Context creation samples nothing.
+- Required `Never` and empty label sets return structured errors containing
+  the spec, resolved binding, `some` location, expanded type and required
+  field path. Lists of uninhabited elements return `[]` without random
+  draws; nested inhabited lists still vary. Function types are internal
+  invariant failures, including inside lists.
+- Added 25 focused tests in `test/test_run.ml`, covering fixed random and
+  concrete-generation vectors, rejection sampling, signed seeds and replay,
+  quotas, aliases, metadata, complete lacks sets, nested pool/row sharing,
+  independent anonymous rows, varying hidden values and uninhabited types.
+- Validation: `dune exec test/test_run.exe` passes all 25 tests; `dune test`,
+  `dune build` and `git diff --check` pass. Spec execution, reports and
+  `duetto-test` remain for the later sub-steps.
 
 ### Tests and completion
 

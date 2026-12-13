@@ -65,6 +65,11 @@
  (libraries duetto alcotest test_support))
 
 (test
+ (name test_run)
+ (modules test_run)
+ (libraries duetto alcotest))
+
+(test
  (name test_usage)
  (modules test_usage)
  (libraries duetto alcotest))
