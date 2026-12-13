@@ -945,7 +945,29 @@ and the `duetto-test` executable.
 
 ## Step 10: running specs (`lib/run.ml`, `duetto-test`)
 
-### Design
+**Proposed implementation plan, reconstructed on December 13, 2026.** The
+earlier request survives in local session history, but its response text
+could not be recovered. The generator table and confirmed decisions below
+were already present in this file. The additional architecture and edge-case
+policies here are proposals for review before implementation.
+
+**Goal:** check a file, initialize it once, execute every spec with concrete
+generated values, and report a deterministic, replayable result.
+
+### Architectural options
+
+| Option | Consequences |
+| --- | --- |
+| Add generation and spec execution to `Eval` | Keeps execution together, but makes the interpreter responsible for randomness, case counts and test outcomes. Step 9 deliberately supplies scope operations so this is unnecessary. |
+| Add `Run`, with internal `Random`, `Generator` and `Report` modules | Keeps the interpreter reusable and all step 10 policy together. The components can be tested independently through their module interfaces. **Recommended.** |
+| Put generation in `lib/generate.ml`, execution in `lib/run.ml`, and reporting in another module | The same separation of responsibilities, with more public modules. Reasonable if their size warrants it; start with the internal modules above. |
+
+`Run` consumes the existing immutable `Core.spec` and expanded `Scheme.ty`
+values, and produces `Eval.value`s. It does not generate from extracted field
+signatures or mutable inference types. No changes to the core syntax or
+evaluation semantics are needed.
+
+### Existing decisions
 
 - **Generators**, driven by `some(T)`'s expanded type:
 
@@ -972,11 +994,167 @@ and the `duetto-test` executable.
 - **`duetto-test file.duetto`** type-checks, evaluates the file, runs every
   spec, prints a line per spec, and exits non-zero if one fails.
 
-### Tests
+### Preparation and generation
 
-Generators (determinism by seed, each table row, token collisions, shared
-rows), the runner (passing and failing specs, the report), and the
-acceptance test: every spec of `examples/invoice.duetto` passes.
+- Prepare each spec once: identify its `Some_value` entries, determine
+  whether it needs 100 cases or one, and collect its type variables, rows
+  and display names. Reuse `Spec.row_lacks` to compute each row's forbidden
+  field names across **all** its occurrences, including nested types and
+  later `some` entries. Anonymous rows already have distinct IDs after
+  lowering; each alias expansion has already happened.
+- Implement splitmix64 using `Int64` arithmetic and logical shifts, without
+  OCaml's `Random`, native-integer overflow, or `Hashtbl.hash`. Use unbiased
+  bounded draws for labels and other finite choices. Fix traversal order:
+  spec entries, list elements and type fields in their existing list order;
+  generated extra fields in a documented name order. Never draw by iterating
+  a hash table.
+- Propose `0L` as the fixed default seed. Derive a separate random stream
+  from the master seed, zero-based spec index and one-based case number
+  using documented splitmix64 mixing. Earlier failures and differing case
+  lengths therefore do not change another case's inputs. Replay is for the
+  same source and generator rules; reordering specs can change their inputs.
+- Give the four numeric alternatives equal probability; draw the whole
+  number uniformly from 2 through 100. Construct all numbers through `Num`
+  with exact values. Choose string and list lengths uniformly from 0 through
+  5; fix and document a small alphabet, for example `abc`.
+- Each case has a fresh generation context. A type variable gets its own
+  opaque namespace, with each occurrence choosing a member uniformly from
+  the same three-token pool. This includes occurrences nested in lists or
+  records. Distinct type variables and row-field pools have disjoint
+  namespaces, allocated by runner-owned state rather than a process global.
+- For a row, choose 0 through 2 extra fields once per case. Use valid Duetto
+  identifiers such as `extra_0`, `extra_1`, skipping the complete lacks set.
+  Memoize its field names and one opaque-token namespace per field.
+  **Share the shape and field types, not the sampled field values:** each
+  generated record draws its own tokens from those pools. Named rows share
+  this descriptor wherever they occur, including all elements of a list;
+  unrelated anonymous rows have independent descriptors. Sharing whole row
+  values would miss bugs that copy another record's hidden fields.
+- Handle uninhabited types explicitly. `Never` and an empty label set have
+  no values; a record is inhabited only if all its required fields are.
+  A list is always inhabited: `[Never]` and lists of uninhabited records
+  generate only `[]`. A required uninhabited `some`, including one hidden by
+  an alias, produces a structured generation error naming the spec, binding,
+  `some` position and type path. It must not be reported as a passing or
+  silently skipped spec. Propose this as a runner error, keeping the type
+  checker's existing treatment of `Never`. A function type reaching the
+  generator is an internal invariant failure: lowering already rejects it.
+
+### Executing cases
+
+- Require a checked core file, as `Eval.prepare` already does. Prepare the
+  evaluator once and call `Eval.file` once for the whole run. Reuse its
+  initialized file environment for every spec and case; purity makes this
+  safe. Retain the whole environment, not just the exported record.
+- At the start of each case, allocate fresh slots for **every** spec local,
+  including `Some_value`s, with `Eval.Env.allocate`. Convert the `Let`
+  entries to the bindings expected by `Eval.install_lambdas`, then install
+  all syntactic lambda locals before executing any entries. This preserves
+  recursive helpers and closures over later generated locals.
+- Walk the spec's entries in source order. Initialize a `Some_value` by
+  generating its value and filling its slot; retain that binding, source
+  position and value in an ordered input log. Initialize an ordinary `Let`
+  with `Eval.initialize_binding`, which already skips installed lambdas.
+  Evaluate an `Ensure` with `Eval.expr` in the same environment.
+- An ensure returning `'true` continues. The first `'false` stops that case
+  and that spec, retaining the ensure's own position. No later entries are
+  evaluated or generated. Report all inputs generated **up to the failure**;
+  do not generate later bindings merely to fill the report. An unexpected
+  value shape remains an internal invariant failure after checking.
+- Stop a failing spec at its first failing case, then continue with the
+  next spec. A spec passes only after its full quota succeeds. Return source
+  order and exact attempted/completed case counts, including the failing
+  attempt. Empty specs and specs without ensures retain the same case-count
+  rule; make their behavior explicit in tests.
+- Preserve existing `Diagnostic.Error` runtime errors, especially stack
+  exhaustion, with spec/case/seed and the inputs already generated. Stop
+  that spec and continue to the next. A failure during file initialization
+  is a file-level error, before any specs run. Do not catch arbitrary host
+  exceptions as test failures. Execution budgets and detection of divergent
+  tail recursion remain outside this step.
+
+### Results, reports and the command
+
+- Keep execution separate from formatting and I/O. `Run` returns structured
+  spec results with the title and spec position, case quota and attempted
+  count, master seed, and either success or the first problem and its input
+  log. Distinguish an ensure failure, a generation error and an existing
+  runtime diagnostic. The position disambiguates duplicate spec titles.
+- Ordinary test failures belong to `Run`'s result type. Do not add a
+  `Diagnostic` variant containing `Eval.value`, which would introduce a
+  dependency cycle. Existing parse, lowering, checking and evaluator errors
+  continue to use `Diagnostic`.
+- `Run.Report` formats one summary line per spec and failure details with
+  one-based case number, master seed, source positions and named generated
+  bindings. Render numbers exactly, strings with Duetto-supported escaping,
+  labels with a quote, and lists and complete records recursively. Record
+  fields have a deterministic order, including hidden row fields.
+- Opaque tokens have **no Duetto source syntax**. Amend the earlier printing
+  promise to use Duetto expressions for concrete values and clearly marked
+  diagnostic notation for tokens, for example `<?A:1>`. The same token has
+  the same spelling throughout a case; different namespaces are distinct,
+  including row-field pools. This introduces no language syntax. The seed
+  replays cases containing tokens.
+- Expose a checked-core entry point (`Run.file`) and a source entry point
+  (`Run.source`). The source path parses and lowers once, calls `Check.file`
+  on that retained core, combines lowering/checking warnings once, then runs
+  it. `Check.source` currently discards the core, so calling it and parsing
+  again is unnecessary. Keep `duetto-check`'s interface unchanged.
+- Add `bin/test.ml` and the `duetto-test` stanza in `bin/dune`. Support
+  `duetto-test [--seed <signed-64-bit-decimal>] [file.duetto]`, with stdin
+  when the path is omitted, matching the checker's input convention. Print
+  warnings and file-level errors to stderr; print spec reports to stdout.
+  Exit 0 when all specs pass, 1 for a failed/error spec or source/file error,
+  and 2 for invalid arguments. Handle file-opening errors without an OCaml
+  exception backtrace, close opened files, and print the replay seed even
+  when the default was used. A file with no specs reports zero specs.
+
+### Sub-steps
+
+Each sub-step is implemented, tested and reviewed before the next starts.
+
+| Sub-step | Content | Tested by |
+| --- | --- | --- |
+| 10a | `Run.Random`, spec preparation and `Run.Generator`, including opaque pools, rows and uninhabited types | fixed random vectors; seed replay; every generator-table row; nested and shared variables/rows; complete lacks sets; `Never` cases |
+| 10b | Case execution and structured results, reusing evaluator scope operations | checked passing/failing specs; one versus 100 cases; source order; helper hoisting and captures; fresh case slots; first-failure stopping; continuation to later specs; generation/runtime errors |
+| 10c | `Run.Report`, exact concrete-value rendering and stable token names | exact passing and failing report text; filename/ensure positions; case and seed; complete generated inputs; strings, fractions, hidden fields and token collisions; reproducible output |
+| 10d | `Run.source`, `duetto-test`, Dune integration and documentation | command output and exit statuses; flags, stdin, missing files and diagnostics; warning order; invoice acceptance; full existing suite |
+
+### Tests and completion
+
+- Add `test/test_run.ml`, passing behavioral sources through `Check.file`
+  before execution, as the evaluator suite does. Test random vectors and
+  generator contracts directly; use fixed seeds to exercise empty/nonempty
+  lists, token equality/inequality and rows with 0, 1 and 2 extra fields,
+  without probabilistic assertions that can occasionally fail.
+- Test row sharing both between separate `some`s and within lists/nested
+  records. Include a later occurrence that enlarges a shared row's lacks
+  set, independent anonymous rows, separate namespaces for distinct type
+  variables, and hidden field values that vary despite a shared row shape.
+- Cover failures before any generation, after several generated inputs,
+  and before a later unexecuted `some`. Verify that replay reproduces the
+  same failure and input log, and that stopping an earlier spec does not
+  change a later spec's random inputs. Test source shadowing by resolved ID.
+- Cover `some(Never)`, a required record field of `Never`, `[Never]`, lists
+  of uninhabited records and nested inhabited lists. Generation errors count
+  as unsuccessful runs. Cover stack diagnostics using the evaluator suite's
+  bounded-stack approach, without hanging tests on divergent programs.
+- Add command-level tests for success, ensure failure, invalid seed/usage,
+  parse/lowering/checking errors, warnings, runtime/generation errors, stdin,
+  no specs and missing files. Keep a small number of full-output snapshots
+  and focused assertions for the rest.
+- Parse, lower and check `examples/invoice.duetto`, initialize it once,
+  then run **every** spec at the fixed default seed. Verify every result
+  passes and the expected one/100 case counts. Repeat selected explicit
+  seeds in the library tests to cover replay and generated row variation.
+- Keep arithmetic semantics in `test_num.ml`; runner tests concern generated
+  domains and integration. Run `dune test`, `dune build`, `git diff --check`
+  and `dune exec duetto-test -- examples/invoice.duetto` for completion.
+  Update the README and this plan with implementation and validation results
+  as each sub-step completes. Shrinking, recipes, function generation,
+  `every`, preconditions/discards and broader numeric domains remain later
+  work.
+
 
 ---
 
