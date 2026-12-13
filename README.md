@@ -49,9 +49,10 @@ formal core's typing rules: it extracts every field's signature from the
 specs, re-checks the specs against the signatures, and checks the
 implementations, with `duetto-check` as its command. The library's core
 evaluator runs checked programs, including structural equality and function
-identity. The runner prepares specs and generates deterministic inputs,
-including opaque values and shared open rows. Spec execution and reporting,
-and the language beyond the formal core, remain; see
+identity. The library runner executes specs over deterministic inputs,
+including opaque values and shared open rows, and returns structured results
+with replay seeds and failing inputs. Formatted reports, the `duetto-test`
+command, and the language beyond the formal core remain; see
 [`NEXT_STEPS.md`](NEXT_STEPS.md) and the roadmap below.
 
 ## Building and testing
@@ -119,7 +120,9 @@ The suites are in `test/`:
   and specs, including lambda execution boundaries and dependency chains.
 - `test_run.ml` checks fixed SplitMix64 vectors, seed replay, spec
   preparation and generated inputs, including shared opaque pools, open
-  rows and uninhabited types.
+  rows and uninhabited types. It also checks case execution, helper scopes,
+  failure stopping, runtime diagnostics and every invoice spec at several
+  fixed seeds.
 - `test_usage.ml` checks usage types: freezing, defaulting empty lists to
   `Never`, and printing in the formal core's notation.
 - `test_spec.ml` checks spec elaboration against the usage column of the
@@ -177,7 +180,7 @@ formal core's test cases, accepted (A) and rejected (R), are test cases in
 
 The initialization-order check is also complete and runs before typing,
 and the core evaluator preserves structural equality and function identity.
-Spec preparation and deterministic input generation are implemented; next
-comes executing specs and reporting their results. Later language extensions
-include struct unions (formal core, section 9.3), whose cases U1 to U5 are
-already written down.
+Specs now execute over deterministic generated inputs and return structured
+results; next come formatted reports and the `duetto-test` command. Later
+language extensions include struct unions (formal core, section 9.3), whose
+cases U1 to U5 are already written down.

@@ -1,5 +1,5 @@
-(* Spec preparation and generation over checked, expanded core types.
-   Execution and reporting are added by the later runner sub-steps. *)
+(* Spec preparation, generation and execution over checked core files.
+   Formatting and command-line integration are separate runner sub-steps. *)
 
 let invariant fmt =
   Printf.ksprintf (fun message -> invalid_arg ("Run: " ^ message)) fmt
@@ -265,3 +265,132 @@ module Generator = struct
         }
     | None -> Ok (value context some.ty)
 end
+
+type input = {
+  var : Core.var;
+  loc : Core.location;
+  ty : Scheme.ty;
+  value : Eval.value;
+}
+
+type problem =
+  | Ensure_failed of Core.location
+  | Generation_error of Generator.error
+  | Runtime_error of Diagnostic.error
+
+type failure = {
+  case_number : int;
+  inputs : input list;
+  problem : problem;
+}
+
+type outcome = Passed | Failed of failure
+
+type spec_result = {
+  spec : Core.spec;
+  case_count : int;
+  attempted_cases : int;
+  completed_cases : int;
+  outcome : outcome;
+}
+
+type result = {
+  seed : int64;
+  specs : spec_result list;
+}
+
+(* Compile scope operations once per spec. Entry order stays intact, while
+   the complete local/lambda lists allow hoisting before the first entry. *)
+type execution_entry =
+  | Binding of Core.binding
+  | Generate of some_value
+  | Ensure of Core.expr * Core.location
+
+type execution_spec = {
+  prepared : prepared_spec;
+  entries : execution_entry list;
+  locals : Core.var list;
+  bindings : Core.binding list;
+}
+
+let prepare_execution prepared =
+  let some_values =
+    List.fold_left
+      (fun vars (some : some_value) -> Eval.Vars.add some.var.id some vars)
+      Eval.Vars.empty prepared.some_values
+  in
+  let entries =
+    List.map
+      (function
+        | Core.Let (var, value) -> Binding { Core.var; value; is_field = false }
+        | Core.Some_value (var, _, _) -> Generate (Eval.Vars.find var.id some_values)
+        | Core.Ensure (expr, loc) -> Ensure (expr, loc))
+      prepared.core.entries
+  in
+  let locals = List.filter_map
+      (function
+        | Binding binding -> Some binding.Core.var
+        | Generate some -> Some some.var
+        | Ensure _ -> None)
+      entries
+  in
+  let bindings = List.filter_map (function Binding binding -> Some binding | _ -> None) entries in
+  { prepared; entries; locals; bindings }
+
+let run_case program outer ~namespaces ~seed ~case_number executable =
+  let inputs = ref [] in
+  let fail problem = Error { case_number; inputs = List.rev !inputs; problem } in
+  try
+    let env = Eval.Env.allocate outer executable.locals in
+    Eval.install_lambdas program env executable.bindings;
+    let generator = Generator.create ~namespaces ~seed ~case_number executable.prepared in
+    let rec entries = function
+      | [] -> Ok ()
+      | Binding binding :: rest ->
+          Eval.initialize_binding program env binding;
+          entries rest
+      | Generate some :: rest ->
+          (match Generator.generate generator some with
+           | Error error -> fail (Generation_error error)
+           | Ok value ->
+               Eval.Env.initialize env some.var value;
+               inputs := { var = some.var; loc = some.loc; ty = some.ty; value } :: !inputs;
+               entries rest)
+      | Ensure (expr, loc) :: rest ->
+          (match Eval.expr program env expr with
+           | Eval.Label "true" -> entries rest
+           | Eval.Label "false" -> fail (Ensure_failed loc)
+           | _ -> invariant "ensure at %s did not return 'true or 'false"
+                    (Position.to_string loc.start_pos))
+    in
+    entries executable.entries
+  with Diagnostic.Error error -> fail (Runtime_error error)
+
+let run_spec program outer ~namespaces ~seed executable =
+  let prepared = executable.prepared in
+  let result attempted_cases completed_cases outcome =
+    { spec = prepared.core; case_count = prepared.case_count; attempted_cases; completed_cases; outcome }
+  in
+  let rec cases case_number =
+    match run_case program outer ~namespaces ~seed ~case_number executable with
+    | Ok () ->
+        if case_number = prepared.case_count then result case_number case_number Passed
+        else cases (case_number + 1)
+    | Error failure -> result case_number (case_number - 1) (Failed failure)
+  in
+  cases 1
+
+let file ?(seed = default_seed) (core : Core.file) =
+  let program = Eval.prepare core in
+  (* This boundary is outside case error handling: a failure here prevents
+     every spec from running and retains the evaluator's file-level error. *)
+  let instance = Eval.file program in
+  let namespaces = Generator.create_namespaces () in
+  let specs =
+    List.mapi
+      (fun index spec ->
+        let executable = prepare_execution (prepare_spec ~index spec) in
+        run_spec program instance.env ~namespaces ~seed executable)
+      core.specs
+  in
+  { seed; specs }

@@ -1,4 +1,4 @@
-(** Preparation and deterministic generation for checked core specs. *)
+(** Preparation, deterministic generation and execution of checked specs. *)
 
 val default_seed : int64
 
@@ -71,3 +71,49 @@ module Generator : sig
       uninhabited element type returns [] without consuming randomness. *)
   val generate : t -> some_value -> (Eval.value, error) result
 end
+
+(** One successfully generated binding, retained in source order only up
+    to the first problem. The failed generator itself has no input value. *)
+type input = {
+  var : Core.var;
+  loc : Core.location;
+  ty : Scheme.ty;
+  value : Eval.value;
+}
+
+type problem =
+  | Ensure_failed of Core.location
+  | Generation_error of Generator.error
+  | Runtime_error of Diagnostic.error
+
+type failure = {
+  case_number : int;
+  inputs : input list;
+  problem : problem;
+}
+
+type outcome = Passed | Failed of failure
+
+type spec_result = {
+  (** Retains the title, position and variable display names for reports. *)
+  spec : Core.spec;
+  case_count : int;
+  (** Includes the unsuccessful attempt, if any. *)
+  attempted_cases : int;
+  (** Cases whose entries all succeeded, excluding an unsuccessful attempt. *)
+  completed_cases : int;
+  outcome : outcome;
+}
+
+type result = {
+  (** The master replay seed, including for files with no specs. *)
+  seed : int64;
+  specs : spec_result list;
+}
+
+(** Initialize a checked file once, then run its specs in source order with
+    fresh local slots and generation contexts per case. Stop a spec at its
+    first problem and continue with the next spec. File initialization errors
+    propagate as Diagnostic.Error; case diagnostics become Runtime_error.
+    Internal invariant failures and other host exceptions propagate. *)
+val file : ?seed:int64 -> Core.file -> result

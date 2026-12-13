@@ -945,10 +945,10 @@ and the `duetto-test` executable.
 
 ## Step 10: running specs (`lib/run.ml`, `duetto-test`)
 
-**Implementation plan** 
-Sub-step 10a implements the nested-module
-architecture and preparation/generation policies below. Execution, reporting
-and command integration remain for sub-steps 10b to 10d.
+**Implementation plan**
+Sub-steps 10a and 10b implement the nested-module architecture, spec
+preparation, generation, case execution and structured results below.
+Reporting and command integration remain for sub-steps 10c and 10d.
 
 **Goal:** check a file, initialize it once, execute every spec with concrete
 generated values, and report a deterministic, replayable result.
@@ -1115,7 +1115,7 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 | Sub-step | Content | Tested by |
 | --- | --- | --- |
 | **10a — complete** | `Run.Random`, spec preparation and `Run.Generator`, including opaque pools, rows and uninhabited types | fixed random vectors; seed replay; every generator-table row; nested and shared variables/rows; complete lacks sets; `Never` cases |
-| 10b | Case execution and structured results, reusing evaluator scope operations | checked passing/failing specs; one versus 100 cases; source order; helper hoisting and captures; fresh case slots; first-failure stopping; continuation to later specs; generation/runtime errors |
+| **10b — complete** | Case execution and structured results, reusing evaluator scope operations | checked passing/failing specs; one versus 100 cases; source order; helper hoisting and captures; fresh case slots; first-failure stopping; continuation to later specs; generation/runtime errors |
 | 10c | `Run.Report`, exact concrete-value rendering and stable token names | exact passing and failing report text; filename/ensure positions; case and seed; complete generated inputs; strings, fractions, hidden fields and token collisions; reproducible output |
 | 10d | `Run.source`, `duetto-test`, Dune integration and documentation | command output and exit statuses; flags, stdin, missing files and diagnostics; warning order; invoice acceptance; full existing suite |
 
@@ -1149,8 +1149,40 @@ Each sub-step is implemented, tested and reviewed before the next starts.
   quotas, aliases, metadata, complete lacks sets, nested pool/row sharing,
   independent anonymous rows, varying hidden values and uninhabited types.
 - Validation: `dune exec test/test_run.exe` passes all 25 tests; `dune test`,
-  `dune build` and `git diff --check` pass. Spec execution, reports and
-  `duetto-test` remain for the later sub-steps.
+  `dune build` and `git diff --check` pass. Case execution follows in 10b.
+
+### Sub-step 10b implementation
+
+- Added `Run.file` for checked core files. It prepares the evaluator and
+  initializes the file exactly once, retaining its complete environment
+  across specs and cases. Each spec's scope operations are prepared once;
+  each case allocates fresh slots for every local and generated binding,
+  then installs every syntactic lambda before executing source entries.
+- Execution interleaves `Eval.initialize_binding`, generation and
+  `Eval.expr` in source order. The first false ensure, generation error or
+  runtime diagnostic stops the spec; the next spec still runs. Later
+  entries are neither evaluated nor sampled to fill an input log.
+- `Run.result` stores the master seed once, including for files with no
+  specs, and returns spec results in source order. Each spec result retains
+  its core spec (title, position and variable display names), quota,
+  attempted/completed case counts and outcome. Attempted cases include an
+  unsuccessful attempt; completed cases are those whose entries all
+  succeeded. Failures retain their one-based case number, problem and
+  ordered input prefix with resolved variables, types, positions and values.
+- Ensure failures retain the ensure keyword's location. Generation errors
+  retain their structured metadata. Existing `Diagnostic.Error`s during a
+  case become runtime problems without losing their diagnostic or earlier
+  inputs; file initialization diagnostics propagate before spec execution.
+  Internal invariant failures and other host exceptions propagate.
+- Added 25 execution/integration tests, bringing the runner suite to 50.
+  They cover case quotas and counts, duplicate titles, failure stopping and
+  continuation, helper hoisting and recursion, captures and shadowing,
+  deterministic replay, uninhabited types, and bounded-stack diagnostics.
+  All 13 invoice specs pass with the expected quotas at seeds `0`, `42`
+  and `-1`, through the checked-core entry point.
+- Validation: the runner suite passes all 50 tests; `dune test`, `dune build`
+  and `git diff --check` pass. Reports and `duetto-test` remain for 10c and
+  10d.
 
 ### Tests and completion
 

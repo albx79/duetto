@@ -7,12 +7,15 @@ module Names = Duetto.Ty.Names
 
 let test name f = Alcotest.test_case name `Quick f
 
-let checked_core source =
-  let lexbuf = Lexing.from_string source in
-  Lexing.set_filename lexbuf "generator.duetto";
-  let core, _ = Duetto.Lower.file (Duetto.Parse.parse lexbuf) in
-  ignore (Duetto.Check.file core);
-  core
+let checked_core ?(filename = "generator.duetto") source =
+  try
+    let lexbuf = Lexing.from_string source in
+    Lexing.set_filename lexbuf filename;
+    let core, _ = Duetto.Lower.file (Duetto.Parse.parse lexbuf) in
+    ignore (Duetto.Check.file core);
+    core
+  with Duetto.Diagnostic.Error error ->
+    Alcotest.failf "source did not check: %s" (Duetto.Diagnostic.string_of_error error)
 
 let prepared source =
   List.mapi (fun index spec -> Run.prepare_spec ~index spec) (checked_core source).specs
@@ -84,8 +87,76 @@ let domains =
   "spec domains { n = some(Num), s = some(String), tag = some('red | 'green | 'blue), \
    xs = some([Num]), r = some({ z: String, a: Num }) }"
 
+let execute ?seed source = Run.file ?seed (checked_core source)
+
+let only_spec (result : Run.result) =
+  match result.specs with
+  | [ spec ] -> spec
+  | _ -> Alcotest.fail "expected one spec result"
+
+let check_counts quota attempted completed (result : Run.spec_result) =
+  Alcotest.(check int) "case quota" quota result.case_count;
+  Alcotest.(check int) "attempted cases" attempted result.attempted_cases;
+  Alcotest.(check int) "completed cases" completed result.completed_cases
+
+let check_pass quota result =
+  check_counts quota quota quota result;
+  match result.Run.outcome with
+  | Run.Passed -> ()
+  | Run.Failed _ -> Alcotest.failf "spec '%s' did not pass" result.spec.title
+
+let check_failure quota case_number result =
+  check_counts quota case_number (case_number - 1) result;
+  match result.Run.outcome with
+  | Run.Failed failure ->
+      Alcotest.(check int) "failure case number" case_number failure.case_number;
+      failure
+  | Run.Passed -> Alcotest.fail "expected a spec problem"
+
+let input_values (failure : Run.failure) =
+  List.map (fun (input : Run.input) -> input.value) failure.inputs
+
+let check_inputs names values (failure : Run.failure) =
+  Alcotest.(check (list string)) "ordered input names" names
+    (List.map (fun (input : Run.input) -> input.var.name) failure.inputs);
+  check_values values (input_values failure)
+
+let check_ensure_failure (failure : Run.failure) =
+  match failure.problem with
+  | Run.Ensure_failed loc -> loc
+  | _ -> Alcotest.fail "expected an ensure failure"
+
+let with_small_stack f =
+  let saved = Gc.get () in
+  Fun.protect ~finally:(fun () -> Gc.set saved)
+    (fun () -> Gc.set { saved with stack_limit = 32768 }; f ())
+
+let check_stack_diagnostic expected = function
+  | Duetto.Diagnostic.Runtime_stack_overflow { position } ->
+      Alcotest.(check (option string)) "runtime position" (Some (Duetto.Position.to_string expected))
+        (Option.map Duetto.Position.to_string position)
+  | error -> Alcotest.failf "unexpected diagnostic: %s" (Duetto.Diagnostic.string_of_error error)
+
+let invoice path =
+  test path (fun () ->
+    let channel = open_in_bin path in
+    let source = Fun.protect ~finally:(fun () -> close_in_noerr channel)
+        (fun () -> really_input_string channel (in_channel_length channel))
+    in
+    let core = checked_core ~filename:path source in
+    List.iter (fun seed ->
+      let result = Run.file ~seed core in
+      Alcotest.(check int64) "replay seed" seed result.seed;
+      Alcotest.(check int) "all invoice specs" 13 (List.length result.specs);
+      Alcotest.(check (list int)) "invoice case quotas"
+        [ 1; 100; 1; 1; 1; 1; 100; 1; 100; 100; 100; 1; 1 ]
+        (List.map (fun (spec : Run.spec_result) -> spec.case_count) result.specs);
+      List.iter (fun (spec : Run.spec_result) -> check_pass spec.case_count spec) result.specs)
+      [ Run.default_seed; 42L; -1L ])
+
 let () =
-  Alcotest.run "run"
+  let examples, argv = Test_support.Fixture_args.arguments () in
+  Alcotest.run ~argv "run"
     [
       ( "random",
         [
@@ -452,4 +523,235 @@ let () =
             check_values [ "[]" ] [ generate context (List.nth inputs 1) ];
             check_values [ value_text baseline ] [ generate context (List.nth inputs 2) ]);
         ] );
+      ( "case execution",
+        [
+          test "a file with no specs still retains its replay seed" (fun () ->
+            let result = execute ~seed:(-42L) "hidden = 1" in
+            Alcotest.(check int64) "master seed" (-42L) result.seed;
+            Alcotest.(check int) "no specs" 0 (List.length result.specs));
+          test "constant specs run once and generated specs run 100 cases" (fun () ->
+            let result = execute
+                "spec constant { n = 1, ensure n == 1, ensure 'true }, \
+                 spec generated { n = some(Num), twice = n + n, ensure twice == 2 * n, \
+                 m = some(Num), total = twice + m, ensure total == n + n + m }"
+            in
+            Alcotest.(check int64) "default seed" Run.default_seed result.seed;
+            List.iter2 check_pass [ 1; 100 ] result.specs);
+          test "empty specs and specs without ensures keep their case quotas" (fun () ->
+            let result = execute
+                "spec empty {}, spec constant { n = 1 }, spec generated { n = some(Num) }"
+            in
+            List.iter2 check_pass [ 1; 1; 100 ] result.specs);
+          test "source order and positions distinguish duplicate titles" (fun () ->
+            let core = checked_core
+                "spec repeated { ensure 'false },\nspec repeated { ensure 'true },\n\
+                 spec last { ensure 'false }"
+            in
+            let result = Run.file core in
+            Alcotest.(check (list string)) "source order" [ "repeated"; "repeated"; "last" ]
+              (List.map (fun (s : Run.spec_result) -> s.spec.title) result.specs);
+            List.iter2 (fun (original : Core.spec) (actual : Run.spec_result) ->
+              Alcotest.(check bool) "retained spec" true (original == actual.spec)) core.specs result.specs;
+            ignore (check_ensure_failure (check_failure 1 1 (List.nth result.specs 0)));
+            check_pass 1 (List.nth result.specs 1);
+            ignore (check_ensure_failure (check_failure 1 1 (List.nth result.specs 2))));
+          test "the first failing case counts as attempted but not completed" (fun () ->
+            let result = execute "spec property { n = some(Num), ensure n == 0 }" in
+            let failure = check_failure 100 3 (only_spec result) in
+            ignore (check_ensure_failure failure);
+            check_inputs [ "n" ] [ "1" ] failure);
+          test "failure before generation skips even an uninhabited some" (fun () ->
+            let result = execute "spec early { ensure 'false, later = some(Never) }" in
+            let failure = check_failure 100 1 (only_spec result) in
+            ignore (check_ensure_failure failure);
+            check_inputs [] [] failure);
+          test "failure retains ordered inputs and the ensure keyword position" (fun () ->
+            let core = checked_core
+                "spec stop {\n  a = some(Num),\n  local = a + 1,\n  ensure local == a + 1,\n\
+                   b = some(String),\n  ensure 'false,\n  later = some(Never),\n  ensure 'false\n}"
+            in
+            let result = only_spec (Run.file core) in
+            let failure = check_failure 100 1 result in
+            let loc = check_ensure_failure failure in
+            Alcotest.(check string) "failing ensure position" "generator.duetto:6:3"
+              (Duetto.Position.to_string loc.start_pos);
+            check_inputs [ "a"; "b" ] [ "0"; "\"babc\"" ] failure;
+            let originals = List.filter_map (function
+              | Core.Some_value (var, ty, loc) -> Some (var, ty, loc)
+              | _ -> None) result.spec.entries
+            in
+            List.iteri (fun i (input : Run.input) ->
+              let var, ty, loc = List.nth originals i in
+              Alcotest.(check bool) "resolved binding" true (var = input.var);
+              Alcotest.(check bool) "some position" true (loc = input.loc);
+              Alcotest.(check bool) "expanded input type" true (ty = input.ty)) failure.inputs);
+          test "failure stops later computed entries and continues to the next spec" (fun () ->
+            let result = execute
+                "spec stop { loop = () -> 1 + loop(), ensure 'false, later = loop() }, \
+                 spec next { n = some(Num), ensure n == n }"
+            in
+            ignore (check_ensure_failure (check_failure 1 1 (List.hd result.specs)));
+            check_pass 100 (List.nth result.specs 1));
+          test "changing an earlier spec's stopping point preserves later inputs" (fun () ->
+            let source outcome =
+              "spec earlier { xs = some([Num]), ensure '" ^ outcome ^ " }, \
+               spec later { n = some(Num), text = some(String), ensure 'false }"
+            in
+            let passing = execute (source "true") and failing = execute (source "false") in
+            check_pass 100 (List.hd passing.specs);
+            ignore (check_failure 100 1 (List.hd failing.specs));
+            let expected = check_failure 100 1 (List.nth passing.specs 1) in
+            let actual = check_failure 100 1 (List.nth failing.specs 1) in
+            check_inputs [ "n"; "text" ] (List.map value_text (input_values expected)) actual);
+          test "failure and opaque inputs replay at explicit signed seeds" (fun () ->
+            let core = checked_core
+                "spec replay { a = some(?A), b = some(A), p = some({ value: A, ..?R }), \
+                 qs = some([{ value: A, ..R }]), ensure 'false }"
+            in
+            List.iter (fun seed ->
+              let first = Run.file ~seed core and second = Run.file ~seed core in
+              Alcotest.(check int64) "seed" seed second.seed;
+              let expected = check_failure 100 1 (only_spec first) in
+              let actual = check_failure 100 1 (only_spec second) in
+              Alcotest.(check bool) "same failure position" true
+                (check_ensure_failure expected = check_ensure_failure actual);
+              check_inputs [ "a"; "b"; "p"; "qs" ] (List.map value_text (input_values expected)) actual)
+              [ Run.default_seed; 42L; -1L; Int64.min_int; Int64.max_int ]);
+        ] );
+      ( "case scopes",
+        [
+          test "helpers are hoisted before both ensures and computed locals" (fun () ->
+            execute "spec hoisted { ensure id(1) == 1, answer = id(2), id = x -> x, ensure answer == 2 }"
+            |> only_spec |> check_pass 1);
+          test "helpers capture later generated bindings through sibling helpers" (fun () ->
+            execute "spec captures { get = () -> sibling(), x = some(Num), \
+                     sibling = () -> x, ensure get() == x, ensure sibling() == x }"
+            |> only_spec |> check_pass 100);
+          test "mutually recursive helpers retain the current case's opaque value" (fun () ->
+            execute "spec recursive { \
+                     f = n -> case n == 0 { 'true -> x, 'false -> g(n - 1) }, \
+                     g = n -> case n == 0 { 'true -> x, 'false -> f(n - 1) }, \
+                     x = some(?A), ensure f(3) == x, ensure g(4) == x }"
+            |> only_spec |> check_pass 100);
+          test "specs retain private file bindings and initialized public fields" (fun () ->
+            let result = execute
+                "hidden = 7, offset = () -> later, later = 2, base: hidden, \
+                 add: x -> x + hidden + offset(), \
+                 spec environment { x = some(Num), ensure base == 7, \
+                   ensure add(x) == x + 9 }, \
+                 spec another { ensure add(1) == 10, ensure base == 7 }"
+            in
+            List.iter2 check_pass [ 100; 1 ] result.specs);
+          test "shadowing uses resolved IDs for file, case, block and parameter locals" (fun () ->
+            execute "x = 99, file_read: () -> x, spec shadowing { x = some(Num), \
+                     get = () -> x, ensure file_read() == 99, ensure get() == x, \
+                     block = { x = 7, <<x }, ensure block == 7, ensure (x -> x)(2) == 2 }"
+            |> only_spec |> check_pass 100);
+          test "nested helpers and captured function identity work with opaque inputs" (fun () ->
+            execute "make: x -> () -> x, spec identity { x = some(?A), \
+                     helper = { get = () -> make(x), <<get }, \
+                     ensure helper() == make(x), ensure helper()() == x }"
+            |> only_spec |> check_pass 100);
+        ] );
+      ( "execution errors",
+        [
+          test "uninhabited generation is unsuccessful even without ensures" (fun () ->
+            List.iter (fun (source, path) ->
+              let result = execute (source ^ ", spec next { ensure 'true }") in
+              let failure = check_failure 100 1 (List.hd result.specs) in
+              check_inputs [] [] failure;
+              (match failure.problem with
+               | Run.Generation_error error ->
+                   Alcotest.(check string) "binding" "bad" error.binding.name;
+                   Alcotest.(check (list string)) "type path" path error.path
+               | _ -> Alcotest.fail "expected a generation error");
+              check_pass 1 (List.nth result.specs 1))
+              [ "spec bad { bad = some(Never) }", [];
+                "Empty: Never, spec bad { bad = some(Empty) }", [];
+                "spec bad { bad = some({ nested: { missing: Never } }) }", [ "nested"; "missing" ] ]);
+          test "generation errors retain only successfully generated inputs" (fun () ->
+            let result = execute
+                "spec generation { a = some(Num), b = some(String), \
+                 bad = some(Never), later = some(Num), ensure 'false }"
+            in
+            let failure = check_failure 100 1 (only_spec result) in
+            check_inputs [ "a"; "b" ] [ "0"; "\"babc\"" ] failure;
+            match failure.problem with
+            | Run.Generation_error error -> Alcotest.(check string) "failed binding" "bad" error.binding.name
+            | _ -> Alcotest.fail "expected a generation error");
+          test "uninhabited element lists and nested inhabited lists execute" (fun () ->
+            execute "Empty: { missing: Never }, spec lists { xs = some([Never]), \
+                     ys = some([Empty]), nested = some([[Never]]), ensure length(xs) == 0, \
+                     ensure length(ys) == 0, ensure map(nested, x -> length(x)) == map(nested, x -> 0) }"
+            |> only_spec |> check_pass 100);
+          test "runtime errors before generation retain no inputs and allow later specs" (fun () ->
+            let core = checked_core
+                "spec runtime { loop = () -> 1 + loop(), ensure loop() == 0, x = some(Num) }, \
+                 spec next { ensure 'true }"
+            in
+            let expected = match (List.hd core.specs).entries with
+              | Core.Let _ :: Core.Ensure (expr, _) :: _ -> expr.loc.start_pos
+              | _ -> Alcotest.fail "missing ensure"
+            in
+            let result = with_small_stack (fun () -> Run.file core) in
+            let failure = check_failure 100 1 (List.hd result.specs) in
+            check_inputs [] [] failure;
+            (match failure.problem with
+             | Run.Runtime_error error -> check_stack_diagnostic expected error
+             | _ -> Alcotest.fail "expected a runtime diagnostic");
+            check_pass 1 (List.nth result.specs 1));
+          test "runtime errors in initializers retain the input prefix and expression position" (fun () ->
+            let core = checked_core
+                "spec runtime { loop = () -> 1 + loop(), a = some(Num), b = some(String), \
+                 broken = loop(), later = some(Never), ensure broken == 0 }, \
+                 spec next { x = some(Num), ensure x == x }"
+            in
+            let expected = List.find_map (function
+              | Core.Let (var, expr) when var.name = "broken" -> Some expr.Core.loc.start_pos
+              | _ -> None) (List.hd core.specs).entries |> Option.get
+            in
+            let result = with_small_stack (fun () -> Run.file ~seed:0L core) in
+            let failure = check_failure 100 1 (List.hd result.specs) in
+            check_inputs [ "a"; "b" ] [ "0"; "\"babc\"" ] failure;
+            (match failure.problem with
+             | Run.Runtime_error error -> check_stack_diagnostic expected error
+             | _ -> Alcotest.fail "expected a runtime diagnostic");
+            check_pass 100 (List.nth result.specs 1));
+          test "runtime errors in ensures retain generated inputs" (fun () ->
+            let core = checked_core
+                "spec runtime { loop = () -> 1 + loop(), a = some(Num), ensure loop() == a }"
+            in
+            let expected = match List.rev (List.hd core.specs).entries with
+              | Core.Ensure (expr, _) :: _ -> expr.loc.start_pos
+              | _ -> Alcotest.fail "missing ensure"
+            in
+            let result = with_small_stack (fun () -> Run.file core) in
+            let failure = check_failure 100 1 (only_spec result) in
+            check_inputs [ "a" ] [ "0" ] failure;
+            match failure.problem with
+            | Run.Runtime_error error -> check_stack_diagnostic expected error
+            | _ -> Alcotest.fail "expected a runtime diagnostic");
+          test "file initialization errors propagate before specs run" (fun () ->
+            let core = checked_core
+                "loop = () -> 1 + loop(), broken = loop(), spec skipped { ensure 'false }"
+            in
+            let expected = (List.nth core.bindings 1).value.loc.start_pos in
+            with_small_stack (fun () ->
+              match Run.file core with
+              | _ -> Alcotest.fail "expected a file initialization diagnostic"
+              | exception Duetto.Diagnostic.Error error -> check_stack_diagnostic expected error));
+          test "unexpected ensure values remain internal invariant failures" (fun () ->
+            (* Checked programs cannot reach this branch. Deliberately
+               corrupt a checked ensure to verify the exception boundary. *)
+            let core = checked_core "spec invalid { ensure 'true }" in
+            let original = List.hd core.specs in
+            let entries = List.map (function
+              | Core.Ensure (expr, loc) -> Core.Ensure ({ expr with node = Core.Num "1" }, loc)
+              | entry -> entry) original.entries
+            in
+            let core = { core with specs = [ { original with entries } ] } in
+            invalid_argument "Run: ensure at generator.duetto:1:16 did not return 'true or 'false"
+              (fun () -> Run.file core));
+        ] );
+      ( "invoice", List.map invoice examples );
     ]
