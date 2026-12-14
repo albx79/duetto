@@ -1,4 +1,4 @@
-(** Preparation, generation, execution and reporting of checked specs. *)
+(** Preparation, generation, execution and reporting of specs. *)
 
 val default_seed : int64
 
@@ -117,6 +117,20 @@ type result = {
     propagate as Diagnostic.Error; case diagnostics become Runtime_error.
     Internal invariant failures and other host exceptions propagate. *)
 val file : ?seed:int64 -> Core.file -> result
+
+type source_result = {
+  run : result;
+  warnings : Diagnostic.warning list;
+}
+
+(** Parse and lower once, check the retained core, then run it. Warnings
+    appear once, in lowering/checking order. [on_warnings] is called once
+    after successful checking, before file initialization, so callers can
+    display warnings even if initialization raises. It defaults to no I/O.
+    Source and file initialization errors propagate as Diagnostic.Error. *)
+val source :
+  ?seed:int64 -> ?on_warnings:(Diagnostic.warning list -> unit) ->
+  Lexing.lexbuf -> source_result
 
 module Report : sig
   (** Render generated data as Duetto expressions. Non-integral numbers use

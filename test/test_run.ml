@@ -90,6 +90,11 @@ let domains =
 
 let execute ?seed source = Run.file ?seed (checked_core source)
 
+let run_source ?seed ?on_warnings ?(filename = "source.duetto") source =
+  let lexbuf = Lexing.from_string source in
+  Lexing.set_filename lexbuf filename;
+  Run.source ?seed ?on_warnings lexbuf
+
 let only_spec (result : Run.result) =
   match result.specs with
   | [ spec ] -> spec
@@ -164,9 +169,10 @@ let invoice path =
     let source = Fun.protect ~finally:(fun () -> close_in_noerr channel)
         (fun () -> really_input_string channel (in_channel_length channel))
     in
-    let core = checked_core ~filename:path source in
     List.iter (fun seed ->
-      let result = Run.file ~seed core in
+      let source_result = run_source ~seed ~filename:path source in
+      Alcotest.(check int) "no warnings" 0 (List.length source_result.warnings);
+      let result = source_result.run in
       Alcotest.(check int64) "replay seed" seed result.seed;
       Alcotest.(check int) "all invoice specs" 13 (List.length result.specs);
       Alcotest.(check (list int)) "invoice case quotas"
@@ -997,6 +1003,73 @@ FAIL spec "pools" at reports.duetto:1:1 (case 1/100; 0 completed)
               Alcotest.(check string) "same result" expected (Report.to_string result);
               Alcotest.(check string) "same seed and source" expected (Report.to_string (Run.file ~seed core)))
               [ Run.default_seed; 42L; -1L ]);
+        ] );
+      ( "source pipeline",
+        [
+          test "source and checked-core results agree, retaining seed and positions" (fun () ->
+            let source =
+              "Number = Num,\nidentity: x -> x,\nspec identity { x = some(Number), ensure identity(x) == x }"
+            in
+            List.iter (fun seed ->
+              let actual = run_source ~seed source in
+              let expected = Run.file ~seed (checked_core ~filename:"source.duetto" source) in
+              Alcotest.(check string) "same report" (Report.to_string expected)
+                (Report.to_string actual.run);
+              check_pass 100 (only_spec actual.run);
+              Alcotest.(check int) "no warnings" 0 (List.length actual.warnings))
+              [ Run.default_seed; -1L; Int64.min_int; Int64.max_int ]);
+          test "lowering, spec and production warnings appear once in order" (fun () ->
+            let observed = ref [] in
+            let result = run_source ~on_warnings:(fun warnings -> observed := warnings :: !observed)
+                {|Bool = 'a | 'a,
+spec s {
+  x = 'a,
+  unused = case x { 'a -> 1, 'b -> 2 },
+  ensure answer() == 1
+},
+answer: () -> case 'a { 'a -> 1, 'c -> 2 }|}
+            in
+            Alcotest.(check (list string)) "ordered warnings"
+              [ "The union at source.duetto:1:8 contains 'a more than once";
+                "The case at source.duetto:4:12 has a branch for 'b, which never reaches it";
+                "The case at source.duetto:7:15 has a branch for 'c, which never reaches it" ]
+              (List.map Duetto.Diagnostic.string_of_warning result.warnings);
+            Alcotest.(check bool) "callback once with the same warnings" true
+              (!observed = [ result.warnings ]);
+            check_pass 1 (only_spec result.run));
+          test "source diagnostics precede execution and warning delivery" (fun () ->
+            List.iter (fun source ->
+              let expected =
+                let lexbuf = Lexing.from_string source in
+                Lexing.set_filename lexbuf "source.duetto";
+                match Duetto.Check.source lexbuf with
+                | _ -> Alcotest.fail "expected a source diagnostic"
+                | exception Duetto.Diagnostic.Error error -> error
+              in
+              let delivered = ref false in
+              (match run_source ~on_warnings:(fun _ -> delivered := true) source with
+               | _ -> Alcotest.fail "expected the same source diagnostic"
+               | exception Duetto.Diagnostic.Error error ->
+                   Alcotest.(check string) "same diagnostic"
+                     (Duetto.Diagnostic.string_of_error expected)
+                     (Duetto.Diagnostic.string_of_error error));
+              Alcotest.(check bool) "no warnings before checking succeeds" false !delivered)
+              [ "spec broken { ensure }";
+                "spec broken { ensure missing }";
+                "read = () -> late, early = read(), late = 1, spec invalid { ensure 1 }";
+                "spec invalid { ensure 1 }";
+                "unused: 1";
+                "answer: 1, spec bad { ensure answer == 'true }" ]);
+          test "warnings are available before file initialization fails" (fun () ->
+            let observed = ref [] in
+            with_small_stack (fun () ->
+              match run_source ~on_warnings:(fun warnings -> observed := warnings :: !observed)
+                  "Bool = 'a | 'a,\nloop = () -> 1 + loop(),\nbroken = loop(),\nspec skipped { ensure 'false }" with
+              | _ -> Alcotest.fail "expected file initialization error"
+              | exception Duetto.Diagnostic.Error (Duetto.Diagnostic.Runtime_stack_overflow _) ->
+                  Alcotest.(check (list (list string))) "warnings before error"
+                    [ [ "The union at source.duetto:1:8 contains 'a more than once" ] ]
+                    (List.map (List.map Duetto.Diagnostic.string_of_warning) !observed)));
         ] );
       ( "invoice", List.map invoice examples );
     ]

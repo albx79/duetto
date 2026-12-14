@@ -53,7 +53,8 @@ identity. The library runner executes specs over deterministic inputs,
 including opaque values and shared open rows, and returns structured results
 with replay seeds and failing inputs. `Run.Report` formats these results,
 including exact concrete values and stable diagnostic names for opaque
-tokens. The `duetto-test` command and the language beyond the formal core
+tokens. `Run.source` checks and runs source files through this pipeline,
+and `duetto-test` exposes it as a command. Extensions beyond the formal core
 remain; see
 [`NEXT_STEPS.md`](NEXT_STEPS.md) and the roadmap below.
 
@@ -88,6 +89,8 @@ dune build                        # build the library and the executables
 dune test                         # run all the tests
 dune exec duetto < file.duetto    # parse a file and run the toy evaluator
 dune exec duetto-check -- file.duetto   # type-check a file
+dune exec duetto-test -- file.duetto    # check and run every spec
+dune exec duetto-test -- --seed -42 file.duetto   # replay with an explicit seed
 ```
 
 `duetto-check` checks initialization order before elaborating specs or
@@ -95,6 +98,24 @@ checking types. It prints the signature of each field, as `name : type`,
 and any warnings, or the first error, with exit code 1. It also reads
 standard input, as in `dune exec duetto-check < file.duetto`. Try it on
 [`examples/invoice.duetto`](examples/invoice.duetto).
+
+`duetto-test [--seed <signed-64-bit-decimal>] [file.duetto]` checks the
+source, initializes the file once, and runs its specs in source order. It
+also reads stdin, as in `dune exec duetto-test < file.duetto`. Specs with
+`some` run 100 cases; other specs run once. The first failed ensure,
+generation error or runtime error stops that spec, and later specs still
+run. Reports include the seed (default `0`), positions, case counts and
+the generated inputs preceding a failure. Reusing the seed with the same
+source replays the generated cases. Concrete inputs print as Duetto
+expressions; opaque tokens use diagnostic notation such as `<?A:1>`.
+
+Spec reports go to stdout; warnings and source/file errors go to stderr.
+The exit code is `0` when all specs pass (including a file with no specs),
+`1` for failed/error specs or source/file errors, and `2` for invalid
+arguments. Seeds must fit a signed 64-bit integer and use decimal digits
+with an optional sign; hexadecimal and underscores are rejected. Give
+`--seed` at most once, before or after the file; `--` ends option parsing.
+Try `dune exec duetto-test -- examples/invoice.duetto`.
 
 The OCaml tests use Alcotest, which is installed as a test-only dependency.
 Individual suites accept Alcotest commands such as `list` and `test`. For
@@ -124,8 +145,12 @@ The suites are in `test/`:
   preparation and generated inputs, including shared opaque pools, open
   rows and uninhabited types. It also checks case execution, helper scopes,
   failure stopping, runtime diagnostics and every invoice spec at several
-  fixed seeds. Report tests check exact output, concrete-expression round
-  trips, complete hidden fields and stable opaque names.
+  fixed seeds through `Run.source`. Report tests check exact output,
+  concrete-expression round trips, complete hidden fields and stable opaque
+  names. Source tests check warning order and diagnostic precedence.
+- `test_run_cli.ml` runs `duetto-test` as a subprocess, checking reports,
+  stdout/stderr separation, exit codes, decimal seed boundaries and replay,
+  stdin, file paths, diagnostics, warnings and the invoice example.
 - `test_usage.ml` checks usage types: freezing, defaulting empty lists to
   `Never`, and printing in the formal core's notation.
 - `test_spec.ml` checks spec elaboration against the usage column of the
@@ -183,7 +208,8 @@ formal core's test cases, accepted (A) and rejected (R), are test cases in
 
 The initialization-order check is also complete and runs before typing,
 and the core evaluator preserves structural equality and function identity.
-Specs now execute over deterministic generated inputs and return structured
-results with formatted reports; next comes the `duetto-test` command. Later
-language extensions include struct unions (formal core, section 9.3), whose
-cases U1 to U5 are already written down.
+Specs now execute over deterministic generated inputs through `Run.source`
+and `duetto-test`, with structured results and replayable reports. Shrinking,
+recipes, function generation, `every`, preconditions/discards and broader
+numeric domains remain later work. Language extensions include struct unions
+(formal core, section 9.3), whose cases U1 to U5 are already written down.

@@ -395,6 +395,19 @@ let file ?(seed = default_seed) (core : Core.file) =
   in
   { seed; specs }
 
+type source_result = {
+  run : result;
+  warnings : Diagnostic.warning list;
+}
+
+let source ?seed ?(on_warnings = fun _ -> ()) lexbuf =
+  let core, lowering_warnings = Lower.file (Parse.parse lexbuf) in
+  let checked = Check.file core in
+  let warnings = lowering_warnings @ checked.warnings in
+  on_warnings warnings;
+  let run = file ?seed core in
+  { run; warnings }
+
 module Report = struct
   (* Names belong to a single case, never to raw namespace numbers or to
      process state. Ordered traversal allocates generic names only when no

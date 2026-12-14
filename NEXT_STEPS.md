@@ -11,7 +11,7 @@ After parsing and lowering, `Check.file` checks initialization order
 5. Re-type every spec against the signatures (step 7).
 6. Infer locals and check fields against their signatures (step 7).
 
-Step 9 evaluates the checked file. Step 10 will run every spec on generated
+Step 9 evaluates the checked file. Step 10 runs every spec on generated
 values.
 
 ## Status
@@ -34,7 +34,7 @@ values.
 | 7d | The pipeline (`Check.file`), the `duetto-check` executable, end-to-end tests | done |
 | 8 | The initialization-order check (`lib/init_order.ml`) | done |
 | 9 | Shared dependency analysis and the evaluator, with function identity (`lib/dependency.ml`, `lib/eval.ml`) | done |
-| 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | planned below |
+| 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | done |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
 
@@ -945,10 +945,9 @@ and the `duetto-test` executable.
 
 ## Step 10: running specs (`lib/run.ml`, `duetto-test`)
 
-**Implementation plan**
-Sub-steps 10a to 10c implement the nested-module architecture, spec
-preparation, generation, case execution, structured results and reports
-below. Source entry-point and command integration remain for sub-step 10d.
+**Step 10 is complete.** Sub-steps 10a to 10d implement the nested-module
+architecture, spec preparation, generation, case execution, structured
+results, reports, source entry point and command below.
 
 **Goal:** check a file, initialize it once, execute every spec with concrete
 generated values, and report a deterministic, replayable result.
@@ -1117,7 +1116,7 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 | **10a — complete** | `Run.Random`, spec preparation and `Run.Generator`, including opaque pools, rows and uninhabited types | fixed random vectors; seed replay; every generator-table row; nested and shared variables/rows; complete lacks sets; `Never` cases |
 | **10b — complete** | Case execution and structured results, reusing evaluator scope operations | checked passing/failing specs; one versus 100 cases; source order; helper hoisting and captures; fresh case slots; first-failure stopping; continuation to later specs; generation/runtime errors |
 | **10c — complete** | `Run.Report`, exact concrete-value rendering and stable token names | exact passing and failing report text; filename/ensure positions; case and seed; complete generated inputs; strings, fractions, hidden fields and token collisions; reproducible output |
-| 10d | `Run.source`, `duetto-test`, Dune integration and documentation | command output and exit statuses; flags, stdin, missing files and diagnostics; warning order; invoice acceptance; full existing suite |
+| **10d — complete** | `Run.source`, `duetto-test`, Dune integration and documentation | command output and exit statuses; flags, stdin, missing files and diagnostics; warning order; invoice acceptance; full existing suite |
 
 ### Sub-step 10a implementation
 
@@ -1219,6 +1218,41 @@ Each sub-step is implemented, tested and reviewed before the next starts.
   including fractions, large numbers, strings and nested records/lists.
 - Validation: the runner suite passes all 69 tests; `dune test`, `dune build`
   and `git diff --check` pass. `Run.source` and `duetto-test` remain for 10d.
+
+### Sub-step 10d implementation
+
+- Added `Run.source`: parse and lower once, retain the core through
+  `Check.file`, combine lowering/checking warnings once, then call
+  `Run.file`. It returns `{ run; warnings }`. The optional `on_warnings`
+  callback receives the ordered warnings after successful checking and
+  before file initialization, allowing the command to display them even
+  when initialization fails. Source/file diagnostics retain their existing
+  exception behavior; the default callback performs no I/O.
+- Added `bin/test.ml` and the public `duetto-test` Dune executable. It reads
+  a path or stdin, retains filenames in diagnostics and reports, accepts
+  one optional signed 64-bit decimal seed, and always prints the effective
+  seed with spec reports. Seeds allow an optional sign and reject other
+  numeric notations or overflow. Options can precede or follow the path;
+  `--` ends option parsing. Duplicate seeds and extra paths are usage errors.
+- Reports go to stdout; warnings and source/file errors go to stderr.
+  Exit codes are 0 for all passing specs (including zero specs), 1 for
+  unsuccessful specs or source/file errors, and 2 for invalid arguments.
+  Opened files close on success or error; file I/O errors produce ordinary
+  diagnostics without an OCaml exception backtrace.
+- Added four source-pipeline tests, bringing the runner suite to 73, and
+  15 subprocess tests in `test/test_run_cli.ml`. Coverage includes reports
+  and exit codes, seed boundaries and invalid syntax, replay, stdin and
+  file paths, warning order, source diagnostics, generation/runtime errors,
+  file initialization errors, missing files and no specs. The library's
+  invoice test now uses `Run.source` at seeds `0`, `42` and `-1`, checking
+  all 13 specs and their one/100 case quotas. The command suite also checks
+  every invoice spec at the default seed.
+- Updated the README with command usage, report behavior, exit codes and
+  deferred work. Validation: `dune test`, `dune build`, `git diff --check`
+  and `dune exec duetto-test -- examples/invoice.duetto` pass. All 13 invoice
+  specs pass from the command. Step 10 is complete; shrinking, recipes,
+  function generation, `every`, preconditions/discards and broader numeric
+  domains remain deferred.
 
 ### Tests and completion
 

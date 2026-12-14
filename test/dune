@@ -73,6 +73,15 @@
  (libraries duetto alcotest test_support))
 
 (test
+ (name test_run_cli)
+ (modules test_run_cli)
+ (deps ../examples/invoice.duetto)
+ (action
+  (run %{test} --command %{exe:../bin/test.exe}
+   --invoice %{dep:../examples/invoice.duetto}))
+ (libraries alcotest unix))
+
+(test
  (name test_usage)
  (modules test_usage)
  (libraries duetto alcotest))
