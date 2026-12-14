@@ -946,9 +946,9 @@ and the `duetto-test` executable.
 ## Step 10: running specs (`lib/run.ml`, `duetto-test`)
 
 **Implementation plan**
-Sub-steps 10a and 10b implement the nested-module architecture, spec
-preparation, generation, case execution and structured results below.
-Reporting and command integration remain for sub-steps 10c and 10d.
+Sub-steps 10a to 10c implement the nested-module architecture, spec
+preparation, generation, case execution, structured results and reports
+below. Source entry-point and command integration remain for sub-step 10d.
 
 **Goal:** check a file, initialize it once, execute every spec with concrete
 generated values, and report a deterministic, replayable result.
@@ -1116,7 +1116,7 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 | --- | --- | --- |
 | **10a — complete** | `Run.Random`, spec preparation and `Run.Generator`, including opaque pools, rows and uninhabited types | fixed random vectors; seed replay; every generator-table row; nested and shared variables/rows; complete lacks sets; `Never` cases |
 | **10b — complete** | Case execution and structured results, reusing evaluator scope operations | checked passing/failing specs; one versus 100 cases; source order; helper hoisting and captures; fresh case slots; first-failure stopping; continuation to later specs; generation/runtime errors |
-| 10c | `Run.Report`, exact concrete-value rendering and stable token names | exact passing and failing report text; filename/ensure positions; case and seed; complete generated inputs; strings, fractions, hidden fields and token collisions; reproducible output |
+| **10c — complete** | `Run.Report`, exact concrete-value rendering and stable token names | exact passing and failing report text; filename/ensure positions; case and seed; complete generated inputs; strings, fractions, hidden fields and token collisions; reproducible output |
 | 10d | `Run.source`, `duetto-test`, Dune integration and documentation | command output and exit statuses; flags, stdin, missing files and diagnostics; warning order; invoice acceptance; full existing suite |
 
 ### Sub-step 10a implementation
@@ -1183,6 +1183,42 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 - Validation: the runner suite passes all 50 tests; `dune test`, `dune build`
   and `git diff --check` pass. Reports and `duetto-test` remain for 10c and
   10d.
+
+### Sub-step 10c implementation
+
+- Added the pure `Run.Report.to_string` formatter, plus `value` and `values`
+  for generated data. Reports start with `Seed: <signed-64-bit-decimal>`,
+  followed by one `PASS`, `FAIL` or `ERROR` summary per spec in source order.
+  Summaries include quoted titles and spec positions; passing specs show
+  their case counts, and unsuccessful specs show their one-based case/quota
+  and completed count. Files without specs print `0 specs` after the seed.
+- Failure details retain the failing ensure's position, an uninhabited
+  binding's path and expanded type, or the original runtime diagnostic.
+  Each generated input is printed in source order with its binding name,
+  complete value and `some` position. An empty input prefix prints
+  `inputs: none`. The output is newline-terminated and performs no I/O.
+- Concrete values use Duetto expressions. Integers print directly; other
+  numbers use exact parenthesized division expressions such as `(1 / 3)`.
+  This avoids `Num.to_string`'s display-only overlined decimals, infinity
+  and bottom. Strings escape quotes, backslashes, newlines and tabs using
+  Duetto's supported escapes, preserving other permitted characters and
+  Unicode. Lists and complete records render recursively; record fields,
+  including hidden fields, use lexical order.
+- Opaque tokens remain diagnostic notation, with one-based pool members.
+  Source types name pools as `<?A:1>`, `<?R.extra_0:1>` or, for anonymous
+  rows, `<?row1.extra_0:1>`. Names are shared across the failing case's input
+  log and reset for the next spec. Standalone `value`/`values` calls use
+  generic `<?opaque1:1>` names in first-occurrence order. Distinct pools
+  remain distinct even when their member numbers match; raw namespace
+  numbers and process-global state never affect the text.
+- Added 19 tests, bringing the runner suite to 69. Full snapshots cover
+  passing specs, ensure failures, generation/runtime errors and opaque
+  inputs. Focused tests cover skipped inputs, signed seeds, quoted titles,
+  nested pools, namespace renaming, complete hidden fields and replay.
+  Concrete values also round-trip through parsing, checking and evaluation,
+  including fractions, large numbers, strings and nested records/lists.
+- Validation: the runner suite passes all 69 tests; `dune test`, `dune build`
+  and `git diff --check` pass. `Run.source` and `duetto-test` remain for 10d.
 
 ### Tests and completion
 

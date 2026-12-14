@@ -3,6 +3,7 @@ module Eval = Duetto.Eval
 module Run = Duetto.Run
 module Random = Run.Random
 module Generator = Run.Generator
+module Report = Run.Report
 module Names = Duetto.Ty.Names
 
 let test name f = Alcotest.test_case name `Quick f
@@ -136,6 +137,26 @@ let check_stack_diagnostic expected = function
       Alcotest.(check (option string)) "runtime position" (Some (Duetto.Position.to_string expected))
         (Option.map Duetto.Position.to_string position)
   | error -> Alcotest.failf "unexpected diagnostic: %s" (Duetto.Diagnostic.string_of_error error)
+
+let contains text fragment =
+  let rec search i =
+    i + String.length fragment <= String.length text
+    && (String.sub text i (String.length fragment) = fragment || search (i + 1))
+  in
+  search 0
+
+let check_contains fragment text = Alcotest.(check bool) fragment true (contains text fragment)
+let check_absent fragment text = Alcotest.(check bool) fragment false (contains text fragment)
+
+let report_source ?seed source =
+  Run.file ?seed (checked_core ~filename:"reports.duetto" source) |> Report.to_string
+
+let check_roundtrip value =
+  let rendered = Report.value value in
+  let core = checked_core ("answer = " ^ rendered) in
+  let instance = Eval.file (Eval.prepare core) in
+  let actual = Eval.Env.find instance.env (List.hd core.bindings).var in
+  Alcotest.(check bool) ("round-trip " ^ rendered) true (Eval.equal value actual)
 
 let invoice path =
   test path (fun () ->
@@ -752,6 +773,230 @@ let () =
             let core = { core with specs = [ { original with entries } ] } in
             invalid_argument "Run: ensure at generator.duetto:1:16 did not return 'true or 'false"
               (fun () -> Run.file core));
+        ] );
+      ( "value rendering",
+        [
+          test "numbers use exact parseable expressions" (fun () ->
+            let values = List.map (fun (n, d) -> Eval.Num (Duetto.Num.of_ints n d))
+                [ 0, 1; -42, 1; 1, 2; 1, 3; -7, 12; 1, 0; 0, 0 ]
+            in
+            Alcotest.(check (list string)) "exact numbers"
+              [ "0"; "-42"; "(1 / 2)"; "(1 / 3)"; "(-7 / 12)"; "(1 / 0)"; "(0 / 0)" ]
+              (Report.values values);
+            List.iter check_roundtrip values;
+            check_roundtrip (Eval.Num (Duetto.Num.of_string "123456789012345678901234567890.0001")));
+          test "strings use Duetto escapes and preserve Unicode" (fun () ->
+            let value = Eval.String "a\"\\\n\té" in
+            Alcotest.(check string) "escaped string" {|"a\"\\\n\té"|} (Report.value value);
+            Alcotest.(check string) "empty string" {|""|} (Report.value (Eval.String ""));
+            check_roundtrip value;
+            check_roundtrip (Eval.String ""));
+          test "other permitted string characters stay literal" (fun () ->
+            (* Duetto has no OCaml-style \r, \b or decimal escapes. Its
+               string grammar permits these characters literally. *)
+            let value = Eval.String "raw\r\000\b" in
+            Alcotest.(check string) "literal characters" "\"raw\r\000\b\"" (Report.value value);
+            check_roundtrip value);
+          test "nested lists, labels and records preserve every field in lexical order" (fun () ->
+            let record fields = Eval.Record
+                (List.fold_left (fun map (name, value) -> Eval.Fields.add name value map) Eval.Fields.empty fields)
+            in
+            let value = record
+                [ "z", Eval.List [ Eval.Num (Duetto.Num.of_ints 1 3) ];
+                  "empty", Eval.unit;
+                  "a", record [ "text", Eval.String "hi"; "tag", Eval.Label "only" ] ]
+            in
+            Alcotest.(check string) "nested value"
+              {|{ a: { tag: 'only, text: "hi" }, empty: {}, z: [(1 / 3)] }|} (Report.value value);
+            check_roundtrip value;
+            List.iter check_roundtrip [ Eval.List []; Eval.Label "case"; Eval.unit ]);
+          test "generic opaque names distinguish namespaces and preserve equal tokens" (fun () ->
+            let token namespace member = Eval.Opaque { namespace; member } in
+            let values =
+              [ token 900 0;
+                Eval.List [ token 2 0; token 900 2; token 2 0 ];
+                Eval.Record (Eval.Fields.empty |> Eval.Fields.add "z" (token 900 0)
+                    |> Eval.Fields.add "a" (token 7 0)) ]
+            in
+            Alcotest.(check (list string)) "shared names"
+              [ "<?opaque1:1>"; "[<?opaque2:1>, <?opaque1:3>, <?opaque2:1>]";
+                "{ a: <?opaque3:1>, z: <?opaque1:1> }" ] (Report.values values);
+            Alcotest.(check string) "fresh standalone names" "<?opaque1:1>" (Report.value (token 7 0));
+            Alcotest.(check (list string)) "empty value list" [] (Report.values []));
+          test "function values remain internal invariant failures" (fun () ->
+            let core = checked_core "f = x -> x" in
+            let instance = Eval.file (Eval.prepare core) in
+            let closure = Eval.Env.find instance.env (List.hd core.bindings).var in
+            List.iter (fun value ->
+              invalid_argument "Run: function value reached the report" (fun () -> Report.value value))
+              [ Eval.Builtin Duetto.Builtins.Length; closure ]);
+        ] );
+      ( "reports",
+        [
+          test "passing specs have exact summaries and case plurals" (fun () ->
+            let actual = report_source
+                "spec constant { ensure 'true },\nspec generated { x = some(Num), ensure x == x }"
+            in
+            Alcotest.(check string) "passing report"
+              "Seed: 0\n\
+               PASS spec \"constant\" at reports.duetto:1:1 (1 case)\n\
+               PASS spec \"generated\" at reports.duetto:2:1 (100 cases)\n" actual);
+          test "failing reports show the first ensure, case, seed and input prefix" (fun () ->
+            let actual = report_source
+                {|spec falsified {
+  n = some(Num),
+  ensure n == 0,
+  later = some(String)
+}|}
+            in
+            Alcotest.(check string) "ensure failure report"
+              {|Seed: 0
+FAIL spec "falsified" at reports.duetto:1:1 (case 3/100; 2 completed)
+  ensure at reports.duetto:3:3 returned 'false
+  inputs:
+    n = 1 (some at reports.duetto:2:7)
+|} actual);
+          test "failure before generation explicitly reports no inputs" (fun () ->
+            let actual = report_source "spec early { ensure 'false, later = some(Never) }" in
+            check_contains "(case 1/100; 0 completed)\n" actual;
+            check_contains "  inputs: none\n" actual;
+            check_absent "later =" actual;
+            check_absent "generation error" actual);
+          test "generation errors include expanded types, paths and prior inputs" (fun () ->
+            let actual = report_source
+                {|Empty: { missing: Never },
+spec impossible {
+  n = some(Num),
+  bad = some({ safe: [?A], nested: Empty, ..?R }),
+  later = some(Never)
+}|}
+            in
+            Alcotest.(check string) "generation error report"
+              {|Seed: 0
+ERROR spec "impossible" at reports.duetto:2:1 (case 1/100; 0 completed)
+  generation error at reports.duetto:4:9: uninhabited type at bad.nested.missing
+  type: { safe: [A], nested: { missing: Never }, ..R }
+  inputs:
+    n = 0 (some at reports.duetto:3:7)
+|} actual);
+          test "runtime errors retain their diagnostic and later spec summaries" (fun () ->
+            let core = checked_core ~filename:"reports.duetto"
+                {|spec runtime {
+  loop = () -> 1 + loop(),
+  n = some(Num),
+  ensure loop() == n
+},
+spec recovery { ensure 'true }|}
+            in
+            let actual = with_small_stack (fun () -> Run.file core) |> Report.to_string in
+            Alcotest.(check string) "runtime error report"
+              {|Seed: 0
+ERROR spec "runtime" at reports.duetto:1:1 (case 1/100; 0 completed)
+  runtime error: Evaluation at reports.duetto:4:10 ran out of stack
+  inputs:
+    n = 0 (some at reports.duetto:3:7)
+PASS spec "recovery" at reports.duetto:6:1 (1 case)
+|} actual);
+          test "named variables and rows distinguish colliding members and retain hidden fields" (fun () ->
+            let actual = report_source ~seed:4L
+                {|spec pools {
+  a = some(?A),
+  b = some(A),
+  other = some(?B),
+  p = some({ value: A, ..?R }),
+  q = some({ value: A, ..R }),
+  anonymous = some({ .. }),
+  ensure 'false
+}|}
+            in
+            Alcotest.(check string) "opaque report"
+              {|Seed: 4
+FAIL spec "pools" at reports.duetto:1:1 (case 1/100; 0 completed)
+  ensure at reports.duetto:8:3 returned 'false
+  inputs:
+    a = <?A:3> (some at reports.duetto:2:7)
+    b = <?A:1> (some at reports.duetto:3:7)
+    other = <?B:3> (some at reports.duetto:4:11)
+    p = { extra_0: <?R.extra_0:2>, extra_1: <?R.extra_1:1>, value: <?A:1> } (some at reports.duetto:5:7)
+    q = { extra_0: <?R.extra_0:1>, extra_1: <?R.extra_1:3>, value: <?A:2> } (some at reports.duetto:6:7)
+    anonymous = { extra_0: <?row1.extra_0:2>, extra_1: <?row1.extra_1:2> } (some at reports.duetto:7:15)
+|} actual);
+          test "nested list and record pools use source names across bindings" (fun () ->
+            let actual = report_source
+                "spec nested { xs = some([{ item: ?A, ..?R }]), y = some(A), ensure 'false }"
+            in
+            check_contains "<?A:" actual;
+            check_contains "<?R.extra_0:" actual;
+            check_absent "<?opaque" actual;
+            check_contains "    xs = [{ extra_0:" actual;
+            check_contains "    y = <?A:" actual);
+          test "reported names are independent of raw namespace numbers" (fun () ->
+            let result = execute
+                "spec pools { a = some(?A), xs = some([{ value: A, ..?R }]), ensure 'false }"
+            in
+            let rec shift = function
+              | Eval.Opaque token -> Eval.Opaque { token with namespace = token.namespace + 1000 }
+              | Eval.List items -> Eval.List (List.map shift items)
+              | Eval.Record fields -> Eval.Record (Eval.Fields.map shift fields)
+              | value -> value
+            in
+            let specs = List.map (fun (spec : Run.spec_result) ->
+              match spec.outcome with
+              | Run.Passed -> spec
+              | Run.Failed failure ->
+                  let inputs = List.map (fun (input : Run.input) -> { input with value = shift input.value }) failure.inputs in
+                  { spec with outcome = Run.Failed { failure with inputs } }) result.specs
+            in
+            Alcotest.(check string) "renamed namespaces" (Report.to_string result)
+              (Report.to_string { result with specs }));
+          test "opaque naming restarts for each failing spec" (fun () ->
+            let actual = report_source
+                "spec one { x = some(?A), ensure 'false },\nspec two { x = some(?A), ensure 'false }"
+            in
+            let input_lines = String.split_on_char '\n' actual
+                |> List.filter (String.starts_with ~prefix:"    x = <?A:")
+            in
+            Alcotest.(check int) "two independent A pools" 2 (List.length input_lines);
+            check_absent "<?A_2:" actual;
+            check_contains "FAIL spec \"two\" at reports.duetto:2:1" actual);
+          test "empty files and signed seed boundaries retain the seed" (fun () ->
+            List.iter (fun seed ->
+              Alcotest.(check string) "empty file report" (Printf.sprintf "Seed: %Ld\n0 specs\n" seed)
+                (report_source ~seed ""))
+              [ Run.default_seed; -1L; Int64.min_int; Int64.max_int ]);
+          test "titles are quoted without losing punctuation or Unicode" (fun () ->
+            let actual = report_source "spec it's \"quoted\" \\ café { ensure 'true }" in
+            Alcotest.(check string) "quoted title"
+              "Seed: 0\nPASS spec \"it's \\\"quoted\\\" \\\\ café\" at reports.duetto:1:1 (1 case)\n" actual);
+          test "a whole generated input log renders every concrete domain" (fun () ->
+            let actual = report_source
+                {|spec domains {
+  n = some(Num),
+  s = some(String),
+  tag = some('red | 'green | 'blue),
+  xs = some([Num]),
+  r = some({ z: String, a: Num }),
+  ensure 'false
+}|}
+            in
+            List.iter (fun line -> check_contains line actual)
+              [ "    n = 0 (some at reports.duetto:2:7)\n";
+                "    s = \"babc\" (some at reports.duetto:3:7)\n";
+                "    tag = 'green (some at reports.duetto:4:9)\n";
+                "    xs = [(1 / 2), 0] (some at reports.duetto:5:8)\n";
+                "    r = { a: 0, z: \"baaba\" } (some at reports.duetto:6:7)\n" ]);
+          test "whole reports replay independently of other formatting calls" (fun () ->
+            let core = checked_core
+                "spec replay { a = some(?A), b = some(A), p = some({ value: A, ..?R }), \
+                 qs = some([{ value: A, ..R }]), ensure 'false }"
+            in
+            List.iter (fun seed ->
+              let result = Run.file ~seed core in
+              let expected = Report.to_string result in
+              ignore (Report.values [ Eval.Opaque { namespace = 9999; member = 2 } ]);
+              Alcotest.(check string) "same result" expected (Report.to_string result);
+              Alcotest.(check string) "same seed and source" expected (Report.to_string (Run.file ~seed core)))
+              [ Run.default_seed; 42L; -1L ]);
         ] );
       ( "invoice", List.map invoice examples );
     ]

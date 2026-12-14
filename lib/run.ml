@@ -1,5 +1,5 @@
-(* Spec preparation, generation and execution over checked core files.
-   Formatting and command-line integration are separate runner sub-steps. *)
+(* Spec preparation, generation, execution and reports over checked core
+   files. Command-line integration is a separate runner sub-step. *)
 
 let invariant fmt =
   Printf.ksprintf (fun message -> invalid_arg ("Run: " ^ message)) fmt
@@ -394,3 +394,178 @@ let file ?(seed = default_seed) (core : Core.file) =
       core.specs
   in
   { seed; specs }
+
+module Report = struct
+  (* Names belong to a single case, never to raw namespace numbers or to
+     process state. Ordered traversal allocates generic names only when no
+     source variable or row-field name is available. *)
+  type names = {
+    tokens : (int, string) Hashtbl.t;
+    used : (string, unit) Hashtbl.t;
+    rows : (int, string) Hashtbl.t;
+    mutable next_token : int;
+    mutable next_row : int;
+  }
+
+  let names () = {
+    tokens = Hashtbl.create 8;
+    used = Hashtbl.create 8;
+    rows = Hashtbl.create 8;
+    next_token = 0;
+    next_row = 0;
+  }
+
+  let token_name names ?preferred namespace =
+    match Hashtbl.find_opt names.tokens namespace with
+    | Some name -> name
+    | None ->
+        let preferred = match preferred with
+          | Some name -> name
+          | None ->
+              names.next_token <- names.next_token + 1;
+              "opaque" ^ string_of_int names.next_token
+        in
+        let rec unused suffix =
+          let candidate = if suffix = 1 then preferred else preferred ^ "_" ^ string_of_int suffix in
+          if Hashtbl.mem names.used candidate then unused (suffix + 1) else candidate
+        in
+        let name = unused 1 in
+        Hashtbl.add names.tokens namespace name;
+        Hashtbl.add names.used name ();
+        name
+
+  let row_name names (spec : Core.spec) id =
+    match List.assoc_opt id spec.row_var_names with
+    | Some name -> name
+    | None ->
+        (match Hashtbl.find_opt names.rows id with
+         | Some name -> name
+         | None ->
+             names.next_row <- names.next_row + 1;
+             let name = "row" ^ string_of_int names.next_row in
+             Hashtbl.add names.rows id name;
+             name)
+
+  (* Identify pools from all logged types before rendering any values. The
+     same pool can first appear nested in a list or record. Hidden row
+     fields use separate names even when their member numbers are equal. *)
+  let rec identify names (spec : Core.spec) ty value =
+    match ty, value with
+    | Scheme.Var id, Eval.Opaque token ->
+        ignore (token_name names ~preferred:(List.assoc id spec.type_var_names) token.namespace)
+    | Scheme.List element, Eval.List items -> List.iter (identify names spec element) items
+    | Scheme.Record (fields, row), Eval.Record values ->
+        List.iter (fun (name, ty) -> identify names spec ty (Eval.Fields.find name values)) fields;
+        (match row with
+         | Scheme.Closed -> ()
+         | Scheme.Row_var id ->
+             Eval.Fields.iter (fun field value ->
+               if not (List.mem_assoc field fields) then
+                 match value with
+                 | Eval.Opaque token ->
+                     let preferred = row_name names spec id ^ "." ^ field in
+                     ignore (token_name names ~preferred token.namespace)
+                 | _ -> invariant "non-opaque value in a generated row") values)
+    | _ -> ()
+
+  let string_literal text =
+    let buffer = Buffer.create (String.length text + 2) in
+    Buffer.add_char buffer '"';
+    String.iter
+      (function
+        | '"' -> Buffer.add_string buffer "\\\""
+        | '\\' -> Buffer.add_string buffer "\\\\"
+        | '\n' -> Buffer.add_string buffer "\\n"
+        | '\t' -> Buffer.add_string buffer "\\t"
+        | character -> Buffer.add_char buffer character)
+      text;
+    Buffer.add_char buffer '"';
+    Buffer.contents buffer
+
+  let render names root =
+    let buffer = Buffer.create 64 in
+    let add = Buffer.add_string buffer in
+    let separated f items =
+      List.iteri (fun i item -> if i > 0 then add ", "; f item) items
+    in
+    let rec value = function
+      | Eval.Num number ->
+          (* Num.to_string's overlined decimals, infinity and bottom are
+             display notation. Division expressions round-trip every exact
+             number through Duetto's existing parser and evaluator. *)
+          (match String.split_on_char '/' (Num.to_fraction_string number) with
+           | [ numerator; "1" ] -> add numerator
+           | [ numerator; denominator ] ->
+               add "("; add numerator; add " / "; add denominator; add ")"
+           | _ -> invariant "invalid fraction in a report")
+      | Eval.String text -> add (string_literal text)
+      | Eval.Label label -> add "'"; add label
+      | Eval.List items -> add "["; separated value items; add "]"
+      | Eval.Record fields ->
+          if Eval.Fields.is_empty fields then add "{}"
+          else begin
+            add "{ ";
+            separated (fun (name, item) -> add name; add ": "; value item) (Eval.Fields.bindings fields);
+            add " }"
+          end
+      | Eval.Opaque token ->
+          let name = token_name names token.namespace in
+          add (Printf.sprintf "<?%s:%Ld>" name (Int64.succ (Int64.of_int token.member)))
+      | Eval.Closure _ | Eval.Builtin _ -> invariant "function value reached the report"
+    in
+    value root;
+    Buffer.contents buffer
+
+  let values values =
+    let names = names () in
+    List.map (render names) values
+
+  let value value = render (names ()) value
+
+  let type_text (spec : Core.spec) ty =
+    Scheme.print ty
+      ~type_var:(fun id -> List.assoc id spec.type_var_names)
+      ~row_var:(fun id -> Option.value ~default:"" (List.assoc_opt id spec.row_var_names))
+
+  let to_string (result : result) =
+    let buffer = Buffer.create 256 in
+    let line fmt = Printf.ksprintf (fun text -> Buffer.add_string buffer text; Buffer.add_char buffer '\n') fmt in
+    let position (loc : Core.location) = Position.to_string loc.start_pos in
+    line "Seed: %Ld" result.seed;
+    if result.specs = [] then line "0 specs";
+    List.iter (fun (spec_result : spec_result) ->
+      let spec = spec_result.spec in
+      let title = string_literal spec.title in
+      match spec_result.outcome with
+      | Passed ->
+          let count = spec_result.completed_cases in
+          line "PASS spec %s at %s (%d %s)" title (position spec.loc) count
+            (if count = 1 then "case" else "cases")
+      | Failed failure ->
+          let status = match failure.problem with Ensure_failed _ -> "FAIL" | _ -> "ERROR" in
+          line "%s spec %s at %s (case %d/%d; %d completed)" status title (position spec.loc)
+            failure.case_number spec_result.case_count spec_result.completed_cases;
+          (match failure.problem with
+           | Ensure_failed loc -> line "  ensure at %s returned 'false" (position loc)
+           | Generation_error error ->
+               let path = String.concat "." (error.binding.name :: error.path) in
+               line "  generation error at %s: uninhabited type at %s" (position error.some_loc) path;
+               line "  type: %s" (type_text spec error.ty)
+           | Runtime_error error ->
+               (match String.split_on_char '\n' (Diagnostic.string_of_error error) with
+                | first :: rest ->
+                    line "  runtime error: %s" first;
+                    List.iter (line "    %s") rest
+                | [] -> assert false));
+          if failure.inputs = [] then line "  inputs: none"
+          else begin
+            let names = names () in
+            List.iter (fun (input : input) -> identify names spec input.ty input.value) failure.inputs;
+            line "  inputs:";
+            List.iter (fun (input : input) ->
+              line "    %s = %s (some at %s)" input.var.name (render names input.value) (position input.loc))
+              failure.inputs
+          end)
+      result.specs;
+    Buffer.contents buffer
+end

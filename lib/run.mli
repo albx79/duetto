@@ -1,4 +1,4 @@
-(** Preparation, deterministic generation and execution of checked specs. *)
+(** Preparation, generation, execution and reporting of checked specs. *)
 
 val default_seed : int64
 
@@ -117,3 +117,21 @@ type result = {
     propagate as Diagnostic.Error; case diagnostics become Runtime_error.
     Internal invariant failures and other host exceptions propagate. *)
 val file : ?seed:int64 -> Core.file -> result
+
+module Report : sig
+  (** Render generated data as Duetto expressions. Non-integral numbers use
+      exact parenthesized division expressions; strings use Duetto escapes.
+      Opaque tokens use diagnostic notation, not source syntax, with generic
+      pool names in first-occurrence order and one-based member numbers.
+      Function values are internal invariant failures. *)
+  val value : Eval.value -> string
+
+  (** Like [value], sharing opaque names across this ordered list. *)
+  val values : Eval.value list -> string list
+
+  (** Pure, newline-terminated report: seed, one summary per spec and first
+      problem details with the input prefix. Opaque names are shared within
+      each failing case, using source type-variable and row-field names
+      where available. Raw namespace numbers never appear in the report. *)
+  val to_string : result -> string
+end

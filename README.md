@@ -51,8 +51,10 @@ implementations, with `duetto-check` as its command. The library's core
 evaluator runs checked programs, including structural equality and function
 identity. The library runner executes specs over deterministic inputs,
 including opaque values and shared open rows, and returns structured results
-with replay seeds and failing inputs. Formatted reports, the `duetto-test`
-command, and the language beyond the formal core remain; see
+with replay seeds and failing inputs. `Run.Report` formats these results,
+including exact concrete values and stable diagnostic names for opaque
+tokens. The `duetto-test` command and the language beyond the formal core
+remain; see
 [`NEXT_STEPS.md`](NEXT_STEPS.md) and the roadmap below.
 
 ## Building and testing
@@ -122,7 +124,8 @@ The suites are in `test/`:
   preparation and generated inputs, including shared opaque pools, open
   rows and uninhabited types. It also checks case execution, helper scopes,
   failure stopping, runtime diagnostics and every invoice spec at several
-  fixed seeds.
+  fixed seeds. Report tests check exact output, concrete-expression round
+  trips, complete hidden fields and stable opaque names.
 - `test_usage.ml` checks usage types: freezing, defaulting empty lists to
   `Never`, and printing in the formal core's notation.
 - `test_spec.ml` checks spec elaboration against the usage column of the
@@ -181,6 +184,6 @@ formal core's test cases, accepted (A) and rejected (R), are test cases in
 The initialization-order check is also complete and runs before typing,
 and the core evaluator preserves structural equality and function identity.
 Specs now execute over deterministic generated inputs and return structured
-results; next come formatted reports and the `duetto-test` command. Later
+results with formatted reports; next comes the `duetto-test` command. Later
 language extensions include struct unions (formal core, section 9.3), whose
 cases U1 to U5 are already written down.
