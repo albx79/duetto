@@ -35,6 +35,7 @@ values.
 | 8 | The initialization-order check (`lib/init_order.ml`) | done |
 | 9 | Shared dependency analysis and the evaluator, with function identity (`lib/dependency.ml`, `lib/eval.ml`) | done |
 | 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | done |
+| 11 | Recipe catalogue and law specs | design draft below |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
 
@@ -1308,3 +1309,154 @@ Each sub-step is implemented, tested and reviewed before the next starts.
    refactored to consume it before the evaluator uses it for captures.
 9. **Numeric semantics remain tested in `test_num.ml`.** Evaluator tests
    cover primitive dispatch and application rather than repeating them.
+
+---
+
+## Step 11: recipe catalogue and law specs
+
+**Design draft.** Value-plus-provenance storage is confirmed. The remaining
+architecture and policies below are proposals for discussion before code is
+written. The language contract comes from `doc/SPEC.md`, sections 7.3 to
+7.6 and 10; this plan must not silently change those rules.
+
+**Goal:** passing specs contribute production implementations to a catalogue;
+other specs draw those implementations; generic laws automatically exercise
+every admitted implementation to which they apply. Reports connect each
+failure to its inputs, producer and recipe dependencies, and distinguish a
+completed passing run from one that could not exercise all its obligations.
+
+### Confirmed representation
+
+- A recipe stores an immutable `Eval.value`, its concrete type, and
+  construction provenance. Draws reuse that value. Purity makes this
+  equivalent to reconstruction from the same inputs, while avoiding a
+  second interpreter for construction recipes.
+- Provenance identifies the producer spec and binding, concrete
+  instantiation, case, generated inputs and recipe dependencies. The run
+  retains its seed. A full replay reconstructs the values through their
+  producers; drawing an admitted value does not rerun its producer.
+- Closures retain the evaluator's lambda-site and capture identity. Recipe
+  storage does not introduce a new equality for Duetto functions.
+
+### Existing requirements
+
+- Only named spec bindings with a concrete function-carrying type are
+  candidates. Their reachable behavior must come entirely from production
+  code. A spec-built container of production functions is eligible; a
+  production closure capturing a spec-written function is a fixture.
+  Opaque values anywhere in the reachable value exclude admission.
+- Function-carrying `some(T)` draws a whole catalogued value. It never
+  synthesizes data fields independently of the function fields. Variables
+  anchored by recipe draws become concrete throughout the instantiation;
+  unanchored variables keep their existing opaque-token behavior. Static
+  extraction still treats both kinds as rigid.
+- Recipe compatibility and law applicability use structural typing,
+  including label-set and `Never` compatibility. Alias spelling and exact
+  type equality are not sufficient matching rules.
+- Law-title marks resolve to aliases, and each has exactly one matching
+  `every` subject. Multiple subjects exercise compatible combinations.
+  Laws do not gate admission, and consumer caps cannot limit law coverage.
+- Admission proceeds in rounds, bounded by recipe depth. A final law pass
+  admits nothing. Missing consumer executions or outstanding non-vacuous
+  law obligations prevent a passing outcome; vacuous user laws warn.
+- Struct unions, compilation, modules, doubles, handlers, second-class
+  values, shrinking and preconditions are separate work. The first example
+  must use the currently implemented production language.
+
+### Proposed architecture
+
+Keep the evaluator responsible for evaluating values. Extend the checked
+spec metadata with frozen binding types, recipe requests, law subjects and
+anchored variables. `Check.file` currently discards the binding types found
+during spec re-checking; retain that information after signatures are fixed.
+Do not infer function types by inspecting runtime closures.
+
+Retain resolved law-title metadata through lowering, alongside the display
+title. The parser already recognizes title marks and `every`; lowering
+currently flattens the marks to text and rejects `every` and
+function-carrying `some`. Validate their semantics before enabling execution.
+
+Two implementation arrangements are possible:
+
+| Arrangement | Consequences |
+| --- | --- |
+| Extend `Run` with catalogue, matching and scheduling modules | Follows step 10's organization, but puts more independently testable policies in the same file. |
+| Put catalogue and recipe matching in a dedicated `Recipe` module; keep scheduling, case execution and reporting in `Run` | Keeps value eligibility and compatibility reusable and independently testable. **Recommended**, subject to review of the metadata interface. |
+
+The catalogue should retain structured provenance independent of report
+formatting. The future UI can navigate that data; building the UI or an
+event-stream API is not a prerequisite for this step.
+
+### Policies to settle before their implementation
+
+1. **Admission unit.** Recommended: a producer instantiation is one spec
+   with one compatible assignment of recipe inputs and anchored types.
+   Stage its candidate values until all its cases pass; discard the batch
+   on failure. A later failing instantiation fails the overall run without
+   retracting earlier admissions. Waiting for all future instantiations of
+   the source spec conflicts with using its recipes to discover those
+   instantiations. This choice is pending discussion.
+2. **Identity versus origin.** Recommended: deduplicate by concrete type
+   and existing value equality, retaining multiple construction origins.
+   Different compatible types remain separate typed entries. Drawing and
+   rebinding the same typed value should not create endless new entries.
+   Define canonical type comparison and stable recipe IDs explicitly;
+   neither pretty-printed values nor host pointer identity is sufficient.
+3. **Depth and alternate origins.** Each construction has depth zero if
+   its case drew no recipes, otherwise one plus the deepest input recipe.
+   If equal values have different origins, define whether the catalogue
+   uses the minimum available depth, and how a shallower origin enables
+   previously blocked work. Preserve actual construction dependencies even
+   if value deduplication creates self-references between catalogue IDs.
+4. **Work scheduling and replay.** Recommended: each round reads a fixed
+   catalogue snapshot, runs previously unseen compatible instantiations in
+   deterministic order, then commits successful batches. Track completed
+   work explicitly: depth bounds alone do not prevent repeated execution
+   of the same instantiation. Define the seed derivation from stable
+   instantiation keys, keeping recipe-free step 10 streams unchanged.
+5. **Case quotas.** Decide whether the existing 100 cases apply to every
+   recipe instantiation, or only when it also synthesizes inputs. A law
+   containing only `every` needs an explicit rule. Whatever the quota,
+   generation remains fresh per case and every applicable subject must run.
+6. **Matching and grounding.** Specify how compatible recipes determine
+   consistent type and row substitutions, including repeated variables,
+   variance and `Never`. Establish the static grounding analysis before
+   enabling recipes in source programs: potential producers and their
+   dependencies must expose missing producers and ungrounded cycles,
+   including polymorphic constructors. Do not equate absence in a bounded
+   runtime exploration with a proof that no producer can exist.
+7. **Run outcomes and limits.** Define the depth default/configuration and
+   an explicit CLI status for inconclusive runs. Keep invalid arguments
+   distinct. Specify a subject-versus-missing-dependency test for vacuous
+   laws, including laws with several subjects. Consumer caps can wait;
+   any later cap must preserve complete law obligations.
+
+### Proposed sub-steps
+
+These are implementation boundaries for review, not permission to enable
+partial source semantics or report incomplete law coverage as a pass.
+
+| Sub-step | Content | Tested by |
+| --- | --- | --- |
+| 11a | Checked spec metadata: final binding types, resolved law marks and subjects, recipe requests and anchored variables | binding types after signature re-checking; alias/mark validation; static rigidity; existing checker behavior |
+| 11b | Catalogue values, production eligibility, typed identity, provenance and staged admission | spec versus production closures and transitive captures; nested containers; opaque exclusion; duplicate origins; failed producer batches |
+| 11c | Structural recipe compatibility and concrete instantiation | label and `Never` inclusion; variance; shared type/row substitutions and lacks constraints; whole-value draws; opaque versus anchored inputs |
+| 11d | Grounding and deterministic rounds with depth limits | missing producers; grounded and ungrounded cycles; new recipes of an existing type; no duplicate work; depth-boundary behavior; replay |
+| 11e | Complete law obligations and structured pass/fail/inconclusive results | all subjects and compatible combinations; structural aliases; narrower result types; failed laws do not revoke recipes; vacuity; final pass admits nothing |
+| 11f | Provenance-aware reports, CLI integration, examples and documentation | producer-to-consumer failure links; replay information; outcome exit codes; complete acceptance example; existing invoice and full suite |
+
+### First complete acceptance example
+
+Use an interface supported by the existing core, such as an `Ordering` over
+a small label set. Bind two implementations made entirely from production
+functions in passing producer specs; observe all declared result labels as
+required by signature extraction. A consumer draws from the catalogue, and
+a generic law uses `every` with anchored inputs.
+
+One implementation should pass its construction examples but violate a law.
+The run must fail that law, identify its producer and case, and retain links
+to consumers that used it. Correcting the implementation must make the run
+pass. Additional cases must distinguish an absent producer, a producer
+that failed, an ungrounded cycle, an ineligible fixture and a vacuous law.
+Existing recipe-free examples and deterministic generation must keep their
+current results.

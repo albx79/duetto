@@ -666,6 +666,15 @@ This is reusable conformance testing, not a static proof. Section 10.9 describes
 
 Each spec has up to three outputs: type constraints, runtime tests, and **construction recipes**. A recipe is a catalogued description of how a spec deterministically builds a value of some type `T`.
 
+**Representation (decided).** The interpreter stores the immutable value
+together with its concrete type and construction provenance, and reuses that
+value when another spec draws the recipe. It does not re-execute the producer
+on each draw. Specs are pure, so retaining an admitted value is equivalent to
+reconstructing it from the same inputs. Provenance records the producing spec
+and binding, its concrete instantiation and case, the generated inputs, and
+the recipes it used. Replaying a run reconstructs values through their
+producers; provenance makes their origins available for diagnostics and tools.
+
 ```duetto
 spec config file yields ordering {
   fs = double { read_text("config.txt") << "by_name" },
