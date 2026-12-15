@@ -116,6 +116,11 @@
   (run %{test} --fixtures %{deps}))
  (libraries duetto alcotest test_support))
 
+(test
+ (name test_spec_metadata)
+ (modules test_spec_metadata)
+ (libraries duetto alcotest))
+
 ; Every example must parse and lower without warnings; as for test_parser,
 ; the files are passed as arguments.
 (test

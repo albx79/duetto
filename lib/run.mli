@@ -40,7 +40,9 @@ type prepared_spec = private {
 }
 
 (** Collect some bindings, variables and complete row lacks sets once, in
-    source/type traversal order. The caller must check the core first. *)
+    source/type traversal order. The caller must check the core first.
+    Recipe draws and law subjects raise Unsupported_spec_execution until
+    catalogue execution is implemented. *)
 val prepare_spec : index:int -> Core.spec -> prepared_spec
 
 module Generator : sig

@@ -291,9 +291,9 @@ let () =
                     Alcotest.(check int) "expanded row id" (List.nth ids index) id
                 | _ -> Alcotest.fail "alias was not expanded")
               prepared.some_values);
-          test "function types are an internal invariant failure" (fun () ->
-            (* Lowering rejects these, even inside empty lists. Deliberately
-               bypass it to exercise the generator's internal contract. *)
+          test "function types are refused during runner preparation" (fun () ->
+            (* Checked recipe metadata is supported before execution. The
+               preparation API must reject even functions inside lists. *)
             let core = (spec "spec invalid { x = some(Num) }").core in
             let input = match core.entries with
               | [ Core.Some_value (var, _, loc) ] -> var, loc
@@ -304,8 +304,10 @@ let () =
             List.iter
               (fun ty ->
                 let core = { core with entries = [ Core.Some_value (var, ty, loc) ] } in
-                invalid_argument "Run: function type reached the generator"
-                  (fun () -> Run.prepare_spec ~index:0 core))
+                match Run.prepare_spec ~index:0 core with
+                | _ -> Alcotest.fail "expected an unsupported-execution diagnostic"
+                | exception Duetto.Diagnostic.Error
+                    (Duetto.Diagnostic.Unsupported_spec_execution _) -> ())
               [ function_ty; Duetto.Scheme.List function_ty ]);
         ] );
       ( "concrete values and replay",

@@ -15,6 +15,7 @@
 type result = {
   (* Every field of the file, in declaration order, with its signature. *)
   signatures : (Core.var * Scheme.t) list;
+  specs : Spec.checked list;
   (* The specs' warnings, from re-typing, then production code's. *)
   warnings : Diagnostic.warning list;
 }
@@ -31,7 +32,7 @@ let file (core : Core.file) =
     candidates;
   (* The first elaboration's warnings are left out: re-typing finds them
      again, with the signatures in place. *)
-  let _, spec_warnings = Spec.file ~signatures core in
+  let specs, spec_warnings = Spec.check_file ~signatures core in
   let _, warnings =
     Infer.check ~signatures
       ~provenance:(fun id -> Option.value ~default:Infer.no_provenance (Hashtbl.find_opt provenance id))
@@ -39,6 +40,7 @@ let file (core : Core.file) =
   in
   {
     signatures = List.map (fun (c : Extract.candidate) -> (c.usage.field, c.scheme)) candidates;
+    specs;
     warnings = spec_warnings @ warnings;
   }
 

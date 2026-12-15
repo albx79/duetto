@@ -77,6 +77,16 @@ type prepared_spec = {
 
 let prepare_spec ~index (core : Core.spec) =
   if index < 0 then invalid_arg "Run.prepare_spec: negative spec index";
+  (* Checking metadata is available before catalogue execution. Refuse the
+     entire run during preparation, before evaluating even the file. *)
+  let unsupported feature (loc : Core.location) =
+    raise (Diagnostic.Error (Diagnostic.Unsupported_spec_execution {
+      feature; position = loc.start_pos })) in
+  List.iter (function
+    | Core.Every_value (_, _, _, loc) -> unsupported "Law subjects ('every')" loc
+    | Core.Some_value (_, ty, loc) when Scheme.contains_function ty ->
+        unsupported "Recipe draws ('some' of a function-carrying type)" loc
+    | _ -> ()) core.entries;
   let lacks = Spec.row_lacks core in
   let type_variables = ref [] and rows = ref [] in
   let rec collect = function
@@ -104,7 +114,7 @@ let prepare_spec ~index (core : Core.spec) =
     List.filter_map
       (function
         | Core.Some_value (var, ty, loc) -> collect ty; Some { var; ty; loc }
-        | Core.Let _ | Core.Ensure _ -> None)
+        | Core.Let _ | Core.Ensure _ | Core.Every_value _ -> None)
       core.entries
   in
   {
@@ -324,6 +334,7 @@ let prepare_execution prepared =
       (function
         | Core.Let (var, value) -> Binding { Core.var; value; is_field = false }
         | Core.Some_value (var, _, _) -> Generate (Eval.Vars.find var.id some_values)
+        | Core.Every_value _ -> invariant "law subject passed runner preparation"
         | Core.Ensure (expr, loc) -> Ensure (expr, loc))
       prepared.core.entries
   in
@@ -381,17 +392,15 @@ let run_spec program outer ~namespaces ~seed executable =
   cases 1
 
 let file ?(seed = default_seed) (core : Core.file) =
+  let executables = List.mapi (fun index spec ->
+    prepare_execution (prepare_spec ~index spec)) core.specs in
   let program = Eval.prepare core in
   (* This boundary is outside case error handling: a failure here prevents
      every spec from running and retains the evaluator's file-level error. *)
   let instance = Eval.file program in
   let namespaces = Generator.create_namespaces () in
   let specs =
-    List.mapi
-      (fun index spec ->
-        let executable = prepare_execution (prepare_spec ~index spec) in
-        run_spec program instance.env ~namespaces ~seed executable)
-      core.specs
+    List.map (run_spec program instance.env ~namespaces ~seed) executables
   in
   { seed; specs }
 

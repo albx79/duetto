@@ -524,9 +524,9 @@ p = some({ name: String, .. }),
 A type variable in a spec has one of two dynamic meanings, decided statically by where it occurs:
 
 - **Opaque**, the default. `some(?A)` generates **opaque tokens**: values that support only `==`, and that belong to no other type. The spec runs as one instantiation, at the token type. Because Duetto has no type-directed dispatch (section 6.2), production code cannot inspect these values.
-- **Anchored**, when the variable also occurs inside a function-carrying `some(...)` or `every(...)`, as `A` does in `ord = some(Ordering(?A))`. Values of such a type must come from the recipe catalogue, and no recipe has the token type, so the variable is instead instantiated with the type argument of each catalogued recipe: the spec runs once per `Ordering` recipe, with `A := Foo`, `A := Num`, and so on, and its `some(A)` produces values of that concrete type. When several variables are anchored, the spec runs once per compatible combination of recipes.
+- **Anchored**, when the variable also occurs inside a function-carrying `some(...)` or `every(...)`, as `A` does in `ord = some(Ordering(?A))`. Values of such a type must come from the recipe catalogue, and no recipe has the token type, so the variable is instead instantiated with the type argument of each catalogued recipe: the spec has one instantiation per `Ordering` recipe, with `A := Foo`, `A := Num`, and so on, and its `some(A)` produces values of that concrete type. When several variables are anchored, the spec has one instantiation per compatible combination of recipes.
 
-Both meanings agree statically: during extraction every `?` variable is rigid (section 12.2), whichever way it is run. Only the cost differs. An opaque spec runs once; an anchored spec runs once per recipe, or per combination, which is what consumer caps (section 10.5) limit.
+Both meanings agree statically: during extraction every `?` variable is rigid (section 12.2), whichever way it is run. Only the cost differs. An opaque spec has one instantiation; an anchored spec has one per recipe, or per combination, which is what consumer caps (section 10.5) limit. Each instantiation runs a batch of cases; section 7.4 defines its case quota.
 
 The guarantee is **parametricity up to equality**. Every Duetto type supports `==`, so "for all `A`" already means "for all `A`, with equality": a function of type `(?A) -> A` must still be the identity, but one of type `(?A, A) -> A` may branch on whether its arguments are equal. To exercise such branches, the generator for abstract types must **produce collisions**, sometimes generating equal values, rather than tokens that are always distinct.
 
@@ -539,6 +539,30 @@ A type that contains a function anywhere, transitively, cannot be synthesized. T
 If no spec could ever construct a recipe for `T`, the compiler reports it: "no spec constructs an `Ordering(Num)`." If one could, but no recipe was admitted in a particular run, the spec is reported as not run, and the run cannot pass (section 10.6). The standard library ships recipes for common cases, such as the natural orderings on `Num` and `String`.
 
 `some` has one meaning everywhere. A law spec checking an ordering and a sorting spec relying on one both draw from the same catalogue, and recipe-derived values are presumed good.
+
+**Recipe enumeration and case quotas (decided).** Recipe inputs enumerate
+all compatible catalogue entries and combinations. They are held fixed
+within an instantiation. After substituting anchored types, an instantiation
+has a quota of 100 cases if at least one `some` synthesizes values, including
+opaque tokens; otherwise it runs one case. Synthesized inputs are generated
+afresh per case. Execution stops at the first failure or error in that
+instantiation, as usual.
+
+For example, if the catalogue has 100 distinct orderings for each of `Num`,
+`String` and `MyType`, `some(Ordering(?A))` uses all 300 entries, with one
+instantiation per entry. It constructs no new orderings and does not sample
+one entry per type or a subset of 100 entries. With no synthesized inputs,
+the spec executes 300 cases. Adding `n = some(Num)` gives each instantiation
+100 generated cases, for 30,000 executions if all pass.
+
+The same rule applies to law subjects drawn by `every`. In
+`every(Ordering(Num))`, `Num` is a type argument selecting stored orderings;
+it is not a request to generate numbers. A separate `x = some(Num)` generates
+numbers to exercise each selected ordering.
+
+Case quotas do not cap the number of recipes a producer contributes. If
+100 generated cases construct 100 distinct eligible typed values and the
+instantiation passes, all are candidates for admission under section 10.5.
 
 ### 7.5 `every` in laws
 
@@ -701,7 +725,7 @@ Coverage extends only to construction paths that some spec describes; it grows a
 2. **It is function-carrying.**
 3. **Its behavior comes only from production code.** Every closure reachable from the value, through record fields, list elements, and the captures of closures, has its lambda literal in production code. Function identity (section 5.1) already tracks each closure's lambda site and captures, so the runner can check this by walking the value. A closure written in a spec, including any double, makes the value a **fixture**.
 4. **Its type is concrete**: it contains no type variables and no opaque tokens (section 7.3). So binding a polymorphic field, as in `f = identity`, does not produce a recipe, while `add1 = make_adder(1)`, of type `(Num) -> Num`, does.
-5. **The spec passed.**
+5. **The producing spec instantiation passed all its cases.**
 
 Consequences:
 
@@ -710,17 +734,70 @@ Consequences:
 - `f = make_lookup(store)`, where `store` is a double, is a fixture, since `f` reaches the double. No recipe ever contains a double, so a recipe reused elsewhere can never call one with an unstubbed input (section 10.7).
 - The function under test is not catalogued merely by being mentioned: a spec that calls `sort_by` does not bind it.
 
-A recipe enters the catalogue only after the spec that constructs it **passes**. Recipes are never admitted provisionally. Admission is monotonic: once admitted, a recipe stays in the catalogue.
+**Admission unit (decided).** A producer instantiation is one spec with one
+compatible assignment of recipe inputs and anchored types. Its candidate
+values and construction origins are staged until **all its cases pass**,
+then admitted subject to eligibility and the depth limit. If any case fails
+or errors, the entire staged batch is discarded, including candidates from
+earlier passing cases. Recipes are never admitted provisionally.
+
+Other instantiations of the same spec can pass and contribute recipes. A
+failed instantiation fails the overall run, but does not retract recipes
+admitted by successful instantiations. Admission is monotonic: once admitted,
+a recipe stays in the catalogue. It does not wait for all possible future
+instantiations of the source spec, since its recipes may enable those
+instantiations.
+
+**Identity and origins (decided).** Constructions with the same concrete
+structural type and equal values share one catalogue entry, retaining all
+their successful construction origins. Value equality is Duetto's existing
+`==`: closures have the same lambda site and equal captures (section 5.1).
+Different lambda literals remain distinct even if they compute the same
+function. Type aliases expand away; different concrete types remain separate
+entries even when their values are equal and the types are compatible.
+
+Construction paths are tested by their producer specs; laws test the
+resulting distinct typed values. Additional origins for an existing entry
+do not create additional consumer instantiations or law obligations merely
+because that value was constructed again. In particular, drawing and
+rebinding a recipe can add an origin without adding a new catalogue entry.
 
 Specs run in rounds until a fixed point:
 
 1. Statically, each spec **needs** the recipe types of its function-carrying `some(...)` and **produces** the function-carrying values of its bindings. Whether a produced value is catalogued is decided when the spec runs, by the rules above.
-2. Round 0 runs the specs that need no recipes. Each passing spec adds its recipes to the catalogue.
-3. Each later round runs the specs whose needs are now covered, including earlier specs re-run with newly available types. Passing specs add more recipes.
-4. Admission stops when a round admits no new recipe within the **depth limit**.
+2. Round 0 starts with an empty catalogue and runs the specs that need no recipes. Successful instantiations contribute staged batches, committed at the end of the round.
+3. Each later round takes a fixed snapshot of the catalogue and runs previously unexecuted compatible instantiations available from that snapshot. New recipes can enable new combinations, including at types already present. Successful batches are committed at the end of the round and become available to draws in the next round.
+4. Admission stops when a round admits no new recipe within the **depth limit** and does not lower any admitted recipe's depth. A lower depth can enable further admissions.
 5. A final pass then runs every law obligation of every admitted recipe that has not run yet (section 10.6). Values that specs bind during the final pass are **not admitted**, since admission has stopped, so the final pass creates no new obligations and terminates.
 
+**Snapshots and batches (decided).** Each instantiation runs one case batch
+against its round's catalogue snapshot. Execution and batch commits have a
+deterministic order. Recipes produced earlier in a round are unavailable to
+later instantiations in that same round. Completed instantiations retain
+their results; additional origins for an existing entry do not cause them
+to run again. Depth improvements may enable further admissions, as described
+below, without changing which typed values an instantiation received.
+
+Each instantiation has a deterministic random stream derived from the run
+seed and its identity. Discovering additional recipe combinations does not
+change the generated inputs of an existing instantiation. The stream does
+not depend on a shared generator consumed by earlier instantiations.
+
 **The depth limit** bounds a recipe's **depth**, not the number of rounds. A recipe built by a spec that drew no recipes has depth 0; one built by a spec that drew recipes has depth one more than the deepest of them. Recursive constructions such as `lexicographic(ord)`, producing an `Ordering([A])` from an `Ordering(A)`, generate an unbounded family: `Ordering([Num])`, `Ordering([[Num]])`, and so on. The limit stops **admission** only. Recipes beyond it are never admitted, so nothing ever uses them and they create no obligations, while laws still run on everything admitted. Reaching the limit is therefore normal, and does not by itself make a run inconclusive. Since admission is monotonic and bounded by depth, the rounds terminate. A cap on instantiations per consumer spec may also be needed to control cost; caps never apply to law specs (section 10.6).
+
+**Depth with multiple origins (decided).** An entry's catalogue depth is
+the minimum depth of its successful construction origins. For example, a
+typed value constructed at depths 1 and 3 has catalogue depth 1; a new
+construction drawing only that recipe has depth 2. Both origins remain in
+its provenance, with their actual construction dependencies. Drawing and
+rebinding an existing recipe through a deeper path cannot increase its
+catalogue depth.
+
+A newly established shallower origin can make further constructions fit
+within the depth limit. The runner must account for that improvement when
+determining which admissions are possible and whether it has reached a
+fixed point. The improvement does not change the entry's identity or
+create additional law obligations for that entry.
 
 The same spec may therefore run several times, with different concrete types, at different points.
 
@@ -728,7 +805,7 @@ A spec that can never run is reported. If no spec could construct a recipe it ne
 
 ### 10.6 Law specs over catalogued types
 
-Recipes are concrete, such as `Ordering(Foo)`, since values with type variables or opaque tokens in their types are never catalogued (section 10.5), while law specs are generic, such as reflexivity over `Ordering(A)`. Type variables are **anchored** by recipe draws (section 7.3): in `every(Ordering(?A))`, `A` is anchored, so the spec runs once per catalogued `Ordering` recipe, with `A` set to that recipe's type argument, such as `A := Foo`. Its `some(A)` then produces `Foo` values, synthesized if `Foo` is function-free and drawn from recipes otherwise.
+Recipes are concrete, such as `Ordering(Foo)`, since values with type variables or opaque tokens in their types are never catalogued (section 10.5), while law specs are generic, such as reflexivity over `Ordering(A)`. Type variables are **anchored** by recipe draws (section 7.3): in `every(Ordering(?A))`, `A` is anchored, so the spec has one instantiation per catalogued `Ordering` recipe, with `A` set to that recipe's type argument, such as `A := Foo`. Its `some(A)` then produces `Foo` values, synthesized if `Foo` is function-free and drawn from recipes otherwise. Each compatible recipe combination runs the case batch described in section 7.4.
 
 Law specs do not gate admission. A recipe used by a sorting spec may also be checked by a law spec in the same round. A broken implementation can therefore cause a small cascade of failures, which section 10.8 addresses.
 
@@ -750,6 +827,16 @@ Law specs do not gate admission. A recipe used by a sorting spec may also be che
 A consumer spec that never ran tested nothing, so it cannot count toward a pass. When it never ran because a recipe it needed came from a spec that failed, the run already fails for that reason.
 
 **Vacuous laws.** A law spec is **vacuous** when no admitted recipe can be used as one of its marked interfaces: it has no subject, so there is nothing for it to check. A vacuous law is exempt from the "ran at least once" rule, and from the compile-time error of section 10.5. This lets the standard library define laws for interfaces that a given program never builds.
+
+**Incompatible law subjects (decided).** Having candidates for each marked
+interface but no compatible combination is **inconclusive**, not vacuous.
+For example, a law relating `Ordering(A)` and `Eq(A)` cannot run when the
+catalogue contains only `Ordering(Num)` and `Eq(String)`. Each interface has
+a subject, but no pair shares the same `A`. This law has checked nothing and
+prevents the overall run from passing; another spec's failure still takes
+precedence in the overall outcome. Report the law, the available concrete
+subject types and the shared type argument that could not be matched.
+The absence of a compatible combination alone does not establish vacuity.
 
 The exemption does not hide a gap. A law creates obligations only for recipes, and a recipe that some spec uses is a subject, so the law is then not vacuous. If an implementation exists but is never catalogued, nothing draws it either, so no spec relies on its lawfulness; a consumer spec that needs one is reported as not run. The exemption is the same for laws in user code and in the standard library, but a vacuous law in user code is reported as a **warning**, "no admitted recipe is an `Ordering`; this law checked nothing," since a user who writes a law usually expects it to apply. A law spec with a subject that cannot be instantiated for another reason, such as a missing recipe for a non-subject `some(...)`, is not vacuous, and makes the run inconclusive as before.
 
@@ -994,7 +1081,7 @@ before spec elaboration or type checking.
 2. Extract the signatures of fields.
 3. Re-type every spec against the extracted signatures. This is the soundness step: each use of a field may be compatible with its signature on its own while a spec that combines several uses is ill-typed.
 4. Typecheck field definitions against those signatures; infer the types of locals.
-5. Execute specs in rounds, admitting each passing spec's recipes to the catalogue, until no new recipe is admitted within the depth limit, then run the remaining law obligations (section 10.5).
+5. Execute specs in snapshot rounds, committing successful instantiations' recipe batches at each round's end, until neither new entries nor lower catalogue depths enable further admission within the depth limit, then run the remaining law obligations (section 10.5).
 6. Report the run outcome, pass, fail, or inconclusive (section 10.6), with failures grouped by shared recipes and constructors (section 10.8).
 
 Steps 1–4 are specified precisely in the formal core document, section 7.4.

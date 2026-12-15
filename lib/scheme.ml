@@ -204,3 +204,11 @@ let names scheme =
          end;
          ""));
   (!types, !rows)
+
+(* Recipe requests draw a whole value whenever its expanded type contains
+   a function. Variables alone do not establish that fact. *)
+let rec contains_function = function
+  | Function _ -> true
+  | Num | String | Never | Labels _ | Var _ -> false
+  | List t -> contains_function t
+  | Record (fields, _) -> List.exists (fun (_, t) -> contains_function t) fields

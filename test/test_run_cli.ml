@@ -184,6 +184,17 @@ Warning: The case at <stdin>:7:15 has a branch for 'c, which never reaches it
              "spec broken { ensure missing }", "Unknown name 'missing'";
              "spec broken { ensure 1 }", "has type Num";
              "read = () -> late, early = read(), late = 1", "used before it is initialized" ]);
+       test "recipe and law execution cannot report a partial pass" (fun () ->
+         List.iter (fun (body, feature) ->
+           let output = run ~input:("spec earlier { ensure 'true },\n" ^ body) [] in
+           check_code 1 output;
+           Alcotest.(check string) "no report" "" output.stdout;
+           check_contains feature output.stderr;
+           check_contains "<stdin>:2:" output.stderr;
+           check_contains "not supported by the spec runner yet" output.stderr;
+           check_absent "Fatal error" output.stderr)
+           [ "spec recipe { f = some((Num) -> Num) }", "Recipe draws";
+             "F: (Num) -> Num, spec `F` law { f = every(F) }", "Law subjects" ]);
        test "file diagnostics retain the path" (fun () ->
          with_file "spec broken { ensure missing }" (fun path ->
            let output = run [ path ] in

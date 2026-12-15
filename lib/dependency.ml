@@ -148,7 +148,8 @@ let analyze (file : Core.file) =
           | Core.Let (var, value) ->
               let info = register scope index var (Some value) in
               binding [] info value
-          | Core.Some_value (var, _, _) -> ignore (register scope index var None)
+          | Core.Some_value (var, _, _) | Core.Every_value (var, _, _, _) ->
+              ignore (register scope index var None)
           | Core.Ensure (e, loc) ->
               let context = [ { scope; index } ] in
               add_site (Ensure_at loc.start_pos) context (references e);

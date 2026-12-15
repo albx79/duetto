@@ -8,8 +8,9 @@
      in scope, so { x } finds an x outside the struct.
    - Type aliases are expanded (formal core, section 2.1), and a name that
      is not a type is reported (spec, section 4.7).
-   - Everything outside the formal core's fragment is rejected with
-     Not_supported, so the type checker never meets it. *)
+   - Recipe requests and resolved law subjects extend the typing fragment;
+     their execution remains gated by the runner. Other unsupported syntax
+     is rejected here, so the type checker never meets it. *)
 
 module A = Ast.Located
 
@@ -30,6 +31,7 @@ type state = {
 
 type alias = {
   params : string list;
+  declaration : Ast.location;
   body : A.type_expr;
   (* The aliases visible where this one is defined, innermost first: a
      body is expanded in its own scope, not in the scope of its use. *)
@@ -228,7 +230,7 @@ let define_aliases table scope entries =
             error (Diagnostic.Duplicate_type { name = p; position = position loc });
           Hashtbl.add seen p ())
         params;
-      Hashtbl.add table name { params; body; scope; expanding = false };
+      Hashtbl.add table name { params; declaration = loc; body; scope; expanding = false };
       name)
     entries
 
@@ -375,7 +377,10 @@ let rec lower_expr st ctx (e : A.expr) : Core.expr =
   | A.Some_val _ when ctx.in_spec ->
       not_supported "'some' other than as the whole value of a spec local" loc
   | A.Some_val _ -> error (Diagnostic.Some_outside_spec { position = position loc })
-  | A.Every _ -> not_supported "'every'" loc
+  | A.Every _ ->
+      error (Diagnostic.Invalid_law {
+        message = "'every' must be the value of a named law-subject binding";
+        position = position loc })
   | A.Double _ -> not_supported "A double" loc
   | A.Compare _ -> not_supported "A comparison with an ordering" loc
 
@@ -428,11 +433,35 @@ and lower_bindings st ctx frame bindings =
 
 (* ---- Specs ---- *)
 
-let rec contains_function = function
-  | Scheme.Function _ -> true
-  | Scheme.Num | Scheme.String | Scheme.Never | Scheme.Labels _ | Scheme.Var _ -> false
-  | Scheme.List t -> contains_function t
-  | Scheme.Record (fields, _) -> List.exists (fun (_, t) -> contains_function t) fields
+let invalid_law loc message =
+  error (Diagnostic.Invalid_law { message; position = position loc })
+
+let resolve_mark aliases (segment : A.title_segment) =
+  match segment.node with
+  | A.Title_text _ -> None
+  | A.Title_mark (_ :: _, _) ->
+      not_supported "A law mark reached through a module path" segment.loc
+  | A.Title_mark ([], name) ->
+      (match find_alias aliases name with
+       | None -> invalid_law segment.loc ("'" ^ name ^ "' must name a type alias in scope")
+       | Some alias ->
+           Some { Core.name; declaration = alias.declaration;
+                  arity = List.length alias.params; loc = segment.loc })
+
+let subject_mark aliases marks (t : A.type_expr) =
+  if marks = [] then invalid_law t.loc "'every' is available only in a law spec";
+  match t.node with
+  | A.Type_ref ([], name) | A.Type_apply ([], name, _) ->
+      (match find_alias aliases name with
+       | Some alias ->
+           (match List.find_opt (fun (mark : Core.law_mark) ->
+                     mark.declaration = alias.declaration) marks with
+            | Some mark -> mark
+            | None -> invalid_law t.loc ("'" ^ name ^ "' is not marked in the law's title"))
+       | None -> invalid_law t.loc ("'" ^ name ^ "' must name a marked type alias"))
+  | A.Type_ref (_ :: _, _) | A.Type_apply (_ :: _, _, _) ->
+      not_supported "A type reached through a module path" t.loc
+  | _ -> invalid_law t.loc "'every' requires a marked type alias, optionally with arguments"
 
 let title_to_string (title : A.spec_title) =
   String.concat ""
@@ -459,6 +488,8 @@ let lower_spec st ctx title entries loc : Core.spec =
          entries)
   in
   check_aliases st types names;
+  let law_marks = List.filter_map (resolve_mark aliases) title in
+  let subjects = Hashtbl.create 4 in
   let frame = new_frame () in
   List.iteri
     (fun index (entry : A.struct_entry) ->
@@ -485,12 +516,17 @@ let lower_spec st ctx title entries loc : Core.spec =
                (match value.node with
                 | A.Some_val t ->
                     let t = lower_type st { aliases; params = []; vars = Some vars } t in
-                    (* Generating functions needs recipes, which are outside
-                       the formal core (section 1). Checked after expansion,
-                       so that an alias cannot hide a function. *)
-                    if contains_function t then
-                      not_supported "'some' of a type that contains a function" value.loc;
                     [ Core.Some_value (info.var, t, value.loc) ]
+                | A.Every t ->
+                    let mark = subject_mark aliases law_marks t in
+                    let t = lower_type st { aliases; params = []; vars = Some vars } t in
+                    if not (Scheme.contains_function t) then
+                      invalid_law value.loc "'every' requires a function-carrying type";
+                    if Hashtbl.mem subjects mark.declaration then
+                      invalid_law value.loc
+                        ("'" ^ mark.name ^ "' has more than one 'every' subject");
+                    Hashtbl.add subjects mark.declaration ();
+                    [ Core.Every_value (info.var, t, mark, value.loc) ]
                 | _ -> [ Core.Let (info.var, lower_expr st ctx value) ])
            | A.Ensure e ->
                frame.current_is_lambda <- false;
@@ -500,8 +536,12 @@ let lower_spec st ctx title entries loc : Core.spec =
            | _ -> not_supported "This entry in a spec" entry.loc)
          entries)
   in
+  List.iter (fun (mark : Core.law_mark) ->
+    if not (Hashtbl.mem subjects mark.declaration) then
+      invalid_law mark.loc ("'" ^ mark.name ^ "' has no 'every' subject")) law_marks;
   {
     Core.title = title_to_string title;
+    law_marks;
     loc;
     entries = lowered;
     type_var_names = vars.type_var_names;

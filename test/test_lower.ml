@@ -101,11 +101,11 @@ let () =
     "spec s { p#0 = some({ first: Num, second: [Num] }) }";
   check "unions are flattened" "Bool = 'true | 'false, Tri = Bool | 'maybe, spec s { t = some(Tri) }"
     "spec s { t#0 = some('true | 'false | 'maybe) }";
-  check_error "some of a function type" "spec s { f = some(() -> Num) }"
-    (not_supported "'some' of a type that contains a function" ":1:14");
-  check_error "some of a function behind an alias"
+  check "some of a function type" "spec s { f = some(() -> Num) }"
+    "spec s { f#0 = some(() -> Num) }";
+  check "some of a function behind an alias"
     "Ordering(A): { compare: (A, A) -> Num },\nspec s { o = some(Ordering(Num)) }"
-    (not_supported "'some' of a type that contains a function" ":2:14");
+    "spec s { o#0 = some({ compare: (Num, Num) -> Num }) }";
 
   check_error "unknown type" "spec s { x = some(Strng) }" "Unknown type 'Strng' at :1:19";
   check_error "a variable before its ?" "spec s { y = some(A), x = some(?A) }" "Unknown type 'A' at :1:19";

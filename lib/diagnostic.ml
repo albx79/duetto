@@ -239,6 +239,14 @@ type error =
   | Some_outside_spec of {
       position: position;
     }
+  | Invalid_law of {
+      message: string;
+      position: position;
+    }
+  | Unsupported_spec_execution of {
+      feature: string;
+      position: position;
+    }
   | Not_supported of {
       feature: string;
       position: position;
@@ -627,6 +635,13 @@ let string_of_error = function
   | Some_outside_spec { position } ->
       Printf.sprintf "'some' at %s is available only in specs"
         (string_of_position position)
+
+  | Invalid_law { message; position } ->
+      Printf.sprintf "Invalid law at %s: %s" (string_of_position position) message
+
+  | Unsupported_spec_execution { feature; position } ->
+      Printf.sprintf "%s, at %s, is not supported by the spec runner yet"
+        feature (string_of_position position)
 
   | Not_supported { feature; position } ->
       Printf.sprintf "%s, at %s, is not supported by the type checker yet"

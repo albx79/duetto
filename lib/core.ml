@@ -4,8 +4,9 @@
    - names are resolved: each use says whether it is a binding inferred
      like a local, a field of the file, or a built-in;
    - operators are calls of built-ins (formal core, section 2.2);
-   - type aliases are expanded, so types are Scheme types;
-   - everything outside the core has been rejected. *)
+   - type aliases are expanded, so requests use Scheme types;
+   - law marks retain their resolved declarations alongside those types.
+   Recipe and law execution is gated separately by the runner. *)
 
 type location = Ast.location
 
@@ -57,16 +58,28 @@ and binding = {
   value : expr;
 }
 
+(* The spelling and declaration of a resolved title mark. Declarations
+   distinguish shadowed aliases; expanded subject types govern structural
+   applicability. Repeated title occurrences retain their own locations. *)
+type law_mark = {
+  name : string;
+  declaration : location;
+  arity : int;
+  loc : location;
+}
+
 type spec_entry =
   | Let of var * expr
   (* x = some(T). Its type and row variables are rigid in the spec (formal
      core, section 5.2). *)
   | Some_value of var * Scheme.ty * location
+  | Every_value of var * Scheme.ty * law_mark * location
   (* ensure e, and the position of the ensure itself. *)
   | Ensure of expr * location
 
 type spec = {
   title : string;
+  law_marks : law_mark list;
   loc : location;
   entries : spec_entry list;
   (* The names of the spec's ?A and ..?R variables, for messages. An
@@ -87,7 +100,7 @@ type file = {
    alone, and a built-in with a leading %, as in %+(a, b). A spec's types
    use the spec's own variable names. *)
 
-let var_to_string v = v.name ^ "#" ^ string_of_int v.id
+let var_to_string (v : var) = v.name ^ "#" ^ string_of_int v.id
 
 let rec expr_to_string ?(operand = false) e =
   let wrap s = if operand then "(" ^ s ^ ")" else s in
@@ -143,6 +156,7 @@ let spec_to_string spec =
   let entry = function
     | Let (v, e) -> var_to_string v ^ " = " ^ expr_to_string e
     | Some_value (v, t, _) -> var_to_string v ^ " = some(" ^ type_to_string t ^ ")"
+    | Every_value (v, t, _, _) -> var_to_string v ^ " = every(" ^ type_to_string t ^ ")"
     | Ensure (e, _) -> "ensure " ^ expr_to_string e
   in
   "spec " ^ spec.title ^ " { " ^ String.concat ", " (List.map entry spec.entries) ^ " }"

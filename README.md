@@ -209,7 +209,10 @@ formal core's test cases, accepted (A) and rejected (R), are test cases in
 The initialization-order check is also complete and runs before typing,
 and the core evaluator preserves structural equality and function identity.
 Specs now execute over deterministic generated inputs through `Run.source`
-and `duetto-test`, with structured results and replayable reports. Shrinking,
-recipes, function generation, `every`, preconditions/discards and broader
-numeric domains remain later work. Language extensions include struct unions
+and `duetto-test`, with structured results and replayable reports. The checker
+also retains final spec binding types, recipe requests, anchored variables
+and resolved law subjects (step 11a). It validates law marks and `every`;
+the runner rejects recipe draws and law subjects until catalogue execution
+is implemented. Shrinking, recipe execution, preconditions/discards and
+broader numeric domains remain later work. Language extensions include struct unions
 (formal core, section 9.3), whose cases U1 to U5 are already written down.
