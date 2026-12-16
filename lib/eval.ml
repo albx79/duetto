@@ -51,12 +51,19 @@ end
 type program = {
   core : Core.file;
   captures : Captures.t;
+  (* Includes nested lambdas in production bindings. A closure retains its
+     own program, so provenance is correct even across program instances. *)
+  production_sites : unit Captures.Sites.t;
 }
 
 (* The caller checks the file first. Neither preparation nor the later
    file initializer runs specs; the runner reuses this metadata per case. *)
 let prepare core =
-  { core; captures = Captures.analyze (Dependency.analyze core) }
+  let production = Dependency.analyze { core with Core.specs = [] } in
+  let production_sites = List.fold_left
+      (fun sites (lambda : Dependency.lambda) -> Captures.Sites.add lambda.site () sites)
+      Captures.Sites.empty production.lambdas in
+  { core; captures = Captures.analyze (Dependency.analyze core); production_sites }
 
 module Vars = Map.Make (Int)
 module Fields = Map.Make (String)

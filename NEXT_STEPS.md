@@ -1440,12 +1440,26 @@ are accepted for checking; the runner explicitly rejects their execution
 before file initialization or any spec runs, pending the catalogue and
 complete scheduling support. This sub-step does not settle vacuity.
 
-Two implementation arrangements are possible:
+**11b is implemented in a dedicated `Recipe` module.** It stores immutable
+values with canonical concrete types, stable catalogue IDs and structured
+construction origins. Eligibility traverses containers and designated
+closure captures, rejecting spec lambdas and opaque values. `Eval.prepare`
+records production lambda sites without changing function equality.
 
-| Arrangement | Consequences |
-| --- | --- |
-| Extend `Run` with catalogue, matching and scheduling modules | Follows step 10's organization, but puts more independently testable policies in the same file. |
-| Put catalogue and recipe matching in a dedicated `Recipe` module; keep scheduling, case execution and reporting in `Run` | Keeps value eligibility and compatibility reusable and independently testable. **Recommended**, subject to review of the metadata interface. |
+A batch records complete passing cases; only a batch that meets its entire
+quota can be committed. Failure discards all staged candidates. Commits
+return persistent catalogue snapshots, deduplicate by concrete type and
+`Eval.equal`, and retain distinct origins without replacing stored values.
+Recommitting the same origins is idempotent. Origin metadata includes the
+producer, binding, concrete type/row assignments, case, generated inputs
+and recipe dependencies, including a draw that rebinds an existing entry.
+
+The storage API takes instantiated types from its caller. Converting checked
+types and finding compatible substitutions belongs to 11c; it does not
+guess types from runtime values. Depth limits and improvements, execution
+rounds and runner integration remain for 11d. Source recipe execution stays
+gated until those requirements and law coverage are implemented. Matching
+will extend `Recipe`; scheduling, case execution and reporting stay in `Run`.
 
 The catalogue should retain structured provenance independent of report
 formatting. The future UI can navigate that data; building the UI or an
@@ -1490,7 +1504,7 @@ partial source semantics or report incomplete law coverage as a pass.
 | Sub-step | Content | Tested by |
 | --- | --- | --- |
 | 11a — done | Checked spec metadata: final binding types, resolved law marks and subjects, recipe requests and anchored variables | binding types after signature re-checking; immutable snapshots and shared IDs; alias/mark validation; static rigidity; execution gate; existing checker behavior |
-| 11b | Catalogue values, production eligibility, typed identity, provenance and staged admission | spec versus production closures and transitive captures; nested containers; opaque exclusion; duplicate origins; failed producer batches |
+| 11b — done | Catalogue values, production eligibility, typed identity, provenance and staged admission | production/spec closures and transitive captures; nested containers; opaque exclusion; canonical types; duplicate origins; 100 distinct values; failed/incomplete batches; persistent snapshots and rebinding |
 | 11c | Structural recipe compatibility and concrete instantiation | label and `Never` inclusion; variance; shared type/row substitutions and lacks constraints; whole-value draws; all recipe entries and compatible combinations; opaque versus anchored inputs; one/100 case quotas after substitution |
 | 11d | Grounding and deterministic snapshot rounds with batch commits and depth limits | missing producers; grounded and ungrounded cycles; snapshot isolation; new recipes of an existing type; no duplicate work; minimum depth across origins; shallower origins unlock admissions; depth-boundary behavior; stable streams and replay |
 | 11e | Complete law obligations and structured pass/fail/inconclusive results | all subjects and compatible combinations; incompatible subject combinations are inconclusive; structural aliases; narrower result types; failed laws do not revoke recipes; vacuity; final pass admits nothing |

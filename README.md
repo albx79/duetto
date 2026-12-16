@@ -213,6 +213,9 @@ and `duetto-test`, with structured results and replayable reports. The checker
 also retains final spec binding types, recipe requests, anchored variables
 and resolved law subjects (step 11a). It validates law marks and `every`;
 the runner rejects recipe draws and law subjects until catalogue execution
-is implemented. Shrinking, recipe execution, preconditions/discards and
-broader numeric domains remain later work. Language extensions include struct unions
+is implemented. The `Recipe` storage layer now provides production eligibility,
+typed deduplication, construction provenance and admission of complete passing
+batches (step 11b). Matching, scheduling, depth limits and execution integration
+remain later work, along with shrinking, preconditions/discards and broader
+numeric domains. Language extensions include struct unions
 (formal core, section 9.3), whose cases U1 to U5 are already written down.
