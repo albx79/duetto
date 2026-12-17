@@ -82,6 +82,57 @@ let passing ?snapshot ?instantiation spec inputs values =
 let one catalogue = match Recipe.entries catalogue with
   | [entry] -> entry | _ -> Alcotest.fail "expected one catalogue entry"
 
+let fn params result = Scheme.Function (params, result)
+let record fields = Scheme.Record (fields, Scheme.Closed)
+let labels labels = Scheme.Labels labels
+
+(* A catalogue whose entry IDs are the positions of [types], with distinct
+   production-only values. *)
+let catalogue = function
+  | [] -> Recipe.empty
+  | types ->
+      let names = List.mapi (fun i _ -> "e" ^ string_of_int i) types in
+      let fixture = prepare ("spec seed { "
+        ^ String.concat ", " (List.map (fun name -> name ^ " = length") names) ^ " }") in
+      let spec = List.hd fixture.specs in
+      let values = List.mapi (fun i ty ->
+        binding spec (List.nth names i), ty, Eval.List [Eval.Builtin Builtins.Length; num i]) types in
+      fst (Recipe.commit Recipe.empty [passing spec [] values])
+
+let checked source = List.hd (prepare source).specs
+let plans snapshot spec = match Recipe.plan snapshot spec with
+  | Recipe.Plans plans -> plans
+  | Recipe.Missing _ | Recipe.Incompatible _ -> Alcotest.fail "expected plans"
+let draws (plan : Recipe.plan) =
+  List.map (fun (draw : Recipe.draw) -> draw.binding.name, (draw.recipe :> int)) plan.instantiation.draws
+let all_draws snapshot spec = List.map draws (plans snapshot spec)
+let generated (plan : Recipe.plan) =
+  List.map (fun ((request : Spec.request), ty) -> request.binding.name, ty) plan.generated
+let type_id (spec : Spec.checked) name =
+  fst (List.find (fun (_, n) -> n = name) spec.core.type_var_names)
+let outcome = function
+  | Recipe.Plans _ -> "plans"
+  | Recipe.Missing requests ->
+      "missing " ^ String.concat " " (List.map (fun (r : Spec.request) -> r.binding.name) requests)
+  | Recipe.Incompatible obstacles ->
+      let show ty = Scheme.to_string (Scheme.of_ty ty) in
+      String.concat "; " ("incompatible" :: List.map (function
+        | Recipe.Unfilled { request; ty } -> "unfilled " ^ request.binding.name ^ ": " ^ show ty
+        | Recipe.Emptied { request; ty } -> "emptied " ^ request.binding.name ^ ": " ^ show ty
+        | Recipe.Undetermined request -> "undetermined " ^ request.binding.name) obstacles)
+let ordering_spec = {|spec laws {
+  ord = some({ compare: (?A, A) -> Num }), eq = some({ same: (A, A) -> Num }), x = some(A)
+}|}
+let compare_ty a = record ["compare", fn [a; a] Scheme.Num]
+let same_ty a = record ["same", fn [a; a] Scheme.Num]
+let ordering_types = [
+  compare_ty Scheme.Num;
+  record ["compare", fn [Scheme.Num; Scheme.String] Scheme.Num];
+  same_ty Scheme.String;
+  same_ty Scheme.Num;
+  compare_ty Scheme.String;
+]
+
 let () = Alcotest.run "recipes" [
   "concrete types", [
     test "canonical fields and labels recurse through containers and functions" (fun () ->
@@ -200,10 +251,10 @@ let () = Alcotest.run "recipes" [
       let catalogue, _ = Recipe.commit Recipe.empty [finished batch] in
       equal "no accidental discovery of other functions" [] (Recipe.entries catalogue));
     test "a typed empty container is function-carrying without a closure instance" (fun () ->
-      let fixture = prepare "spec empty { fs = some([(Num) -> Num]) }" in
+      let fixture = prepare "spec empty { fs = [length] }" in
       let spec = List.hd fixture.specs in
-      (* The storage boundary accepts a checked, concretely typed value;
-         obtaining a draw is the later matching/scheduling layer's task. *)
+      (* The storage boundary accepts a checked, concretely typed value from
+         its caller, whatever binding produced it. *)
       let ready = passing spec [] [binding spec "fs", Scheme.List function_ty, Eval.List []] in
       let catalogue, _ = Recipe.commit Recipe.empty [ready] in
       equal "retained empty list" true (Eval.equal (one catalogue).value (Eval.List [])));
@@ -348,5 +399,160 @@ let () = Alcotest.run "recipes" [
       let third = passing other [] [binding other "f", function_ty, value "f"] in
       let catalogue, _ = Recipe.commit snapshot (batches @ [third]) in
       equal "four independent origins" 4 (List.length (List.hd (Recipe.entries catalogue)).origins));
+  ];
+  "matching", [
+    test "label sets and Never follow polarity" (fun () ->
+      let spec = checked "In: 'a | 'b, Out: 'x | 'y, spec c { f = some((In) -> Out) }" in
+      let snapshot = catalogue [
+        fn [labels ["a"; "b"; "c"]] (labels ["x"]);
+        fn [labels ["a"]] (labels ["x"]);
+        fn [labels ["a"; "b"]] (labels ["x"; "y"; "z"]);
+        fn [Scheme.Never] (labels ["x"]);
+        fn [labels ["a"; "b"]] Scheme.Never;
+      ] in
+      equal "wider parameters, narrower or Never results" [["f", 0]; ["f", 4]] (all_draws snapshot spec);
+      let spec = checked "spec c { f = some((Never) -> Num) }" in
+      let snapshot = catalogue [fn [Scheme.String] Scheme.Num; fn [Scheme.Num] Scheme.String] in
+      equal "a Never parameter accepts any entry parameter" [["f", 0]] (all_draws snapshot spec));
+    test "records are exact without a row" (fun () ->
+      let spec = checked "spec c { r = some({ run: (Num) -> Num }) }" in
+      let run = fn [Scheme.Num] Scheme.Num in
+      let snapshot = catalogue [record ["run", run; "extra", Scheme.Num]; record ["run", run]] in
+      equal "exact field set" [["r", 1]] (all_draws snapshot spec));
+    test "repeated variables bind exactly, across requests" (fun () ->
+      let spec = checked ordering_spec in
+      let ps = plans (catalogue ordering_types) spec in
+      equal "consistent combinations" [["ord", 0; "eq", 3]; ["ord", 4; "eq", 2]] (List.map draws ps);
+      let a = type_id spec "A" in
+      equal "type arguments" [[a, Scheme.Num]; [a, Scheme.String]]
+        (List.map (fun (p : Recipe.plan) -> List.map (fun (id, ty) -> id, Recipe.Type.to_scheme ty)
+          p.instantiation.types) ps);
+      equal "anchored some" [["x", Scheme.Num]; ["x", Scheme.String]] (List.map generated ps));
+    test "a variable does not take a narrower label set" (fun () ->
+      let spec = checked "spec c { f = some((?A) -> A) }" in
+      let snapshot = catalogue [fn [labels ["a"; "b"]] (labels ["a"]); fn [labels ["a"]] (labels ["a"])] in
+      equal "exact binding" [["f", 1]] (all_draws snapshot spec));
+    test "missing candidates differ from incompatible combinations" (fun () ->
+      let spec = checked ordering_spec in
+      let pick ids = catalogue (List.map (List.nth ordering_types) ids) in
+      equal "no entry serves eq" "missing eq" (outcome (Recipe.plan (pick [0; 4]) spec));
+      equal "empty catalogue" "missing ord eq" (outcome (Recipe.plan Recipe.empty spec));
+      equal "Num ordering, String equality" "incompatible" (outcome (Recipe.plan (pick [0; 2]) spec)));
+    test "rows take leftover fields, avoiding the lacks set" (fun () ->
+      let spec = checked "spec c { r = some({ run: (Num) -> Num, ..?R }), s = some({ tag: Num, ..R }) }" in
+      let run = fn [Scheme.Num] Scheme.Num in
+      let snapshot = catalogue [
+        record ["name", Scheme.String; "run", run];
+        record ["run", run; "tag", Scheme.Num];
+        record ["run", run];
+      ] in
+      let ps = plans snapshot spec in
+      equal "tag is in the lacks set" [["r", 0]; ["r", 2]] (List.map draws ps);
+      equal "substituted rows"
+        [["s", record ["tag", Scheme.Num; "name", Scheme.String]]; ["s", record ["tag", Scheme.Num]]]
+        (List.map generated ps);
+      let spec = checked "spec c { a = some({ f: (Num) -> Num, ..?R }), b = some({ g: (Num) -> Num, ..R }) }" in
+      let snapshot = catalogue [
+        record ["f", run; "x", Scheme.Num];
+        record ["g", run; "x", Scheme.String];
+        record ["g", run; "x", Scheme.Num];
+      ] in
+      equal "one row for both requests" [["a", 0; "b", 2]] (all_draws snapshot spec));
+    test "a some that carries a function after substitution is drawn" (fun () ->
+      let spec = checked "spec c { r = some({ run: (Num) -> Num, ..?R }), s = some({ tag: Num, ..R }) }" in
+      let run = fn [Scheme.Num] Scheme.Num in
+      let snapshot = catalogue [
+        record ["extra", run; "run", run];
+        record ["extra", run; "tag", Scheme.Num];
+        record ["extra", run; "tag", Scheme.String];
+      ] in
+      let ps = plans snapshot spec in
+      equal "whole-value draw" [["r", 0; "s", 1]] (List.map draws ps);
+      equal "nothing generated" [1] (List.map (fun (p : Recipe.plan) -> p.case_count) ps);
+      let spec = checked "spec c { f = some((?A) -> Num), g = some(A) }" in
+      let snapshot = catalogue [fn [run] Scheme.Num; run] in
+      equal "A := (Num) -> Num, or A := Num" [["f", 0; "g", 1]; ["f", 1]] (all_draws snapshot spec);
+      equal "no entry for the new draw" "incompatible; unfilled g: (Num) -> Num"
+        (outcome (Recipe.plan (catalogue [fn [run] Scheme.Num]) spec)));
+    test "every entry and combination, one entry filling two requests" (fun () ->
+      let spec = checked "spec c { f = some((Num) -> Num), g = some((Num) -> Num) }" in
+      let snapshot = catalogue (List.init 3 (fun _ -> fn [Scheme.Num] Scheme.Num)) in
+      equal "three entries" 3 (List.length (Recipe.entries snapshot));
+      equal "lexicographic product"
+        (List.concat_map (fun f -> List.map (fun g -> ["f", f; "g", g]) [0; 1; 2]) [0; 1; 2])
+        (all_draws snapshot spec);
+      let spec = checked "spec c { f = some((Num) -> Num) }" in
+      let snapshot = catalogue (List.init 100 (fun _ -> fn [Scheme.Num] Scheme.Num)) in
+      equal "100 instantiations" 100 (List.length (plans snapshot spec)));
+    test "opaque and anchored variables, and case quotas after substitution" (fun () ->
+      let spec = checked {|spec c {
+  ord = some({ compare: (?A, A) -> Num }), x = some(A), y = some(?B), z = some({ ..?S })
+}|} in
+      let snapshot = catalogue [compare_ty Scheme.Num] in
+      let p = List.hd (plans snapshot spec) in
+      equal "only A is substituted" [type_id spec "A"] (List.map fst p.instantiation.types);
+      equal "no anchored rows" [] p.instantiation.rows;
+      let row = match List.assoc "z" (generated p) with
+        | Scheme.Record ([], (Scheme.Row_var _ as row)) -> row | _ -> Alcotest.fail "expected an opaque row" in
+      equal "generated" ["x", Scheme.Num; "y", Scheme.Var (type_id spec "B"); "z", Scheme.Record ([], row)]
+        (generated p);
+      equal "100 cases" 100 p.case_count;
+      let quota source = List.map (fun (p : Recipe.plan) -> p.case_count) (plans snapshot (checked source)) in
+      equal "draws only" [1] (quota "spec c { ord = some({ compare: (?A, A) -> Num }) }");
+      equal "opaque tokens only" [100] (quota "spec c { ord = some({ compare: (Num, Num) -> Num }), y = some(?B) }");
+      equal "recipe-free with some" [100] (quota "spec c { n = some(Num) }");
+      equal "recipe-free without some" [1] (quota "spec c { n = 1, ensure n == 1 }"));
+    test "a substitution that leaves nothing to generate is incompatible" (fun () ->
+      let spec = checked "spec c { f = some((?A) -> Num), x = some(A) }" in
+      let snapshot = catalogue [fn [Scheme.Never] Scheme.Num; fn [labels []] Scheme.Num; fn [Scheme.Num] Scheme.Num] in
+      equal "only the inhabited argument" [["f", 2]] (all_draws snapshot spec);
+      equal "no inhabited argument" "incompatible; emptied x: Never"
+        (outcome (Recipe.plan (catalogue [fn [Scheme.Never] Scheme.Num]) spec));
+      let spec = checked "spec c { f = some((Num) -> Num), x = some(Never) }" in
+      equal "uninhabited in the source: left to the generator" [["x", Scheme.Never]]
+        (List.map generated (plans (catalogue [fn [Scheme.Num] Scheme.Num]) spec)));
+    test "an entry that does not determine a variable is rejected" (fun () ->
+      let spec = checked "spec c { f = some(() -> [?A]), x = some(A) }" in
+      let empty = record [] in
+      let snapshot = catalogue [fn [empty] Scheme.Never; fn [empty] (Scheme.List Scheme.Num)] in
+      equal "only the determining entry" [["f", 1]] (all_draws snapshot spec);
+      equal "undetermined" "incompatible; undetermined f"
+        (outcome (Recipe.plan (catalogue [fn [empty] Scheme.Never]) spec)));
+    test "binding types follow polarity and the instantiation" (fun () ->
+      let spec = checked ordering_spec in
+      let p = List.hd (plans (catalogue ordering_types) spec) in
+      let open Spec_type in
+      let set ?upper lower = Labels { id = 0; lower; upper } in
+      let a = type_id spec "A" in
+      let ty = Function ([set ~upper:["a"; "b"] ["a"]; set ["c"]; Rigid a],
+                         Record (["out", set ~upper:["x"; "y"] ["x"];
+                                  "none", List (Unresolved { id = 0; empty_origin = true })], Closed)) in
+      equal "concrete" (fn [labels ["a"; "b"]; labels ["c"]; Scheme.Num]
+                          (record ["out", labels ["x"]; "none", Scheme.List Scheme.Never]))
+        (Recipe.binding_type spec p.instantiation ty);
+      List.iter (fun ty -> equal "not concrete" None
+          (Recipe.Type.of_scheme (Recipe.binding_type spec p.instantiation ty)))
+        [Rigid (a + 100); Function ([Unresolved { id = 0; empty_origin = false }], Num);
+         Record ([], Unresolved_row { id = 0; lacks = [] })];
+      let x = List.assoc (binding spec "x") spec.bindings in
+      equal "checked binding" Scheme.Num (Recipe.binding_type spec p.instantiation x));
+    test "begin_batch accepts exactly the plans of its draws" (fun () ->
+      let spec = checked ordering_spec in
+      let snapshot = catalogue ordering_types in
+      let p = List.hd (plans snapshot spec) in
+      let start instantiation = ignore (begin_batch ~snapshot ~instantiation spec) in
+      start p.instantiation;
+      start { p.instantiation with draws = List.rev p.instantiation.draws };
+      let draw name id = { Recipe.binding = binding spec name; recipe = (List.nth (Recipe.entries snapshot) id).id } in
+      let a = type_id spec "A" in
+      List.iter (fun instantiation -> invalid (fun () -> start instantiation)) [
+        { p.instantiation with types = [a, concrete Scheme.String] };
+        { p.instantiation with types = [] };
+        { p.instantiation with draws = [draw "ord" 0] };
+        { p.instantiation with draws = [draw "ord" 0; draw "eq" 2] };
+        { p.instantiation with draws = p.instantiation.draws @ [draw "x" 0] };
+        { p.instantiation with rows = [0, []] };
+        Recipe.no_inputs;
+      ]);
   ];
 ]

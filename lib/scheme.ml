@@ -212,3 +212,19 @@ let rec contains_function = function
   | Num | String | Never | Labels _ | Var _ -> false
   | List t -> contains_function t
   | Record (fields, _) -> List.exists (fun (_, t) -> contains_function t) fields
+
+(* The required record fields from the root to the first uninhabited type
+   ([Never] or an empty label set), or None. [] means the type itself.
+   Lists, possibly empty, and functions are always inhabited. *)
+let rec uninhabited_path = function
+  | Never | Labels [] -> Some []
+  | Record (fields, _) ->
+      let rec first = function
+        | [] -> None
+        | (name, t) :: rest ->
+            (match uninhabited_path t with
+             | Some path -> Some (name :: path)
+             | None -> first rest)
+      in
+      first fields
+  | Num | String | Var _ | Labels _ | List _ | Function _ -> None

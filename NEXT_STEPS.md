@@ -1461,15 +1461,60 @@ rounds and runner integration remain for 11d. Source recipe execution stays
 gated until those requirements and law coverage are implemented. Matching
 will extend `Recipe`; scheduling, case execution and reporting stay in `Run`.
 
+**11c is implemented (confirmed design below).** Matching and concrete
+instantiation live in `Recipe`; nothing runs yet, and the source runner
+keeps its gate.
+
+1. **Compatibility.** An entry of concrete type E serves a request of type
+   T when their structures agree, with records exact unless T has a row
+   variable. At a concrete label set of T, a positive position requires
+   E ⊆ T and a negative one T ⊆ E. `Never` in E at a positive position, or
+   in T at a negative one, matches anything. Variables and rows bind
+   **exactly**: `A` binds to E's subterm, `R` to E's leftover fields, which
+   must avoid `R`'s lacks set; every occurrence in the combination must
+   agree. This is the consistency rule of extraction's `U ⊑ σ`. So
+   `('a|'b) -> 'a` does not serve `(A) -> A`.
+2. **Binding types.** A checked binding type is instantiated
+   polarity-aware: a label variable denotes its lower bound at positive
+   positions and its upper bound at negative ones (the lower bound when the
+   upper is unbounded). Empty-list variables become `Never`, as in usage
+   freezing. Opaque variables and rows, and other unresolved variables and
+   rows, stay variables, so the binding is not concrete.
+3. **Draws created by substitution.** A request is drawn whenever its
+   type, under the substitution so far, carries a function. A plain
+   `some(A)` with `A := (Num) -> Num` is therefore drawn, and any variable
+   it binds is anchored by that draw. Every variable of a drawn request must
+   end up bound.
+4. **Nothing to generate.** A combination whose substitution makes a
+   generated `some` uninhabited (`A := Never`, an empty label set, or one
+   in a required field) is incompatible, not a generation error. A `some`
+   that is uninhabited in the source keeps its step 10 generation error.
+5. **Enumeration.** Draws are made in source order of the requests that
+   need one, entries in catalogue ID order, lexicographically, pruning a
+   partial substitution as soon as it conflicts. Requests range
+   independently, so one entry can fill two requests.
+
+`Recipe.plan` returns every compatible combination with its
+instantiation, the substituted types of the generated `some`s and its case
+quota; or, if there is none, whether a request has no candidate on its own
+or every request has candidates but no combination is compatible. In the
+latter case it lists the obstacles that rejected combinations met, beyond
+conflicts between entries: a draw created by substitution that no entry
+fills (a missing recipe), a generated `some` left uninhabited, or an entry
+that does not determine its request's variables.
+`Recipe.binding_type` instantiates a checked binding type for
+`pass_case`. `begin_batch` validates its instantiation with the same
+matcher. Grounding, which relates producer types that still contain rigid
+variables to requests, is a different relation and stays in 11d.
+
 The catalogue should retain structured provenance independent of report
 formatting. The future UI can navigate that data; building the UI or an
 event-stream API is not a prerequisite for this step.
 
 ### Policies to settle before their implementation
 
-1. **Matching and grounding.** Specify how compatible recipes determine
-   consistent type and row substitutions, including repeated variables,
-   variance and `Never`. Establish the static grounding analysis before
+1. **Grounding.** Matching is settled by the 11c design above. Establish
+   the static grounding analysis before
    enabling recipes in source programs: potential producers and their
    dependencies must expose missing producers and ungrounded cycles,
    including polymorphic constructors. Do not equate absence in a bounded
@@ -1505,7 +1550,7 @@ partial source semantics or report incomplete law coverage as a pass.
 | --- | --- | --- |
 | 11a — done | Checked spec metadata: final binding types, resolved law marks and subjects, recipe requests and anchored variables | binding types after signature re-checking; immutable snapshots and shared IDs; alias/mark validation; static rigidity; execution gate; existing checker behavior |
 | 11b — done | Catalogue values, production eligibility, typed identity, provenance and staged admission | production/spec closures and transitive captures; nested containers; opaque exclusion; canonical types; duplicate origins; 100 distinct values; failed/incomplete batches; persistent snapshots and rebinding |
-| 11c | Structural recipe compatibility and concrete instantiation | label and `Never` inclusion; variance; shared type/row substitutions and lacks constraints; whole-value draws; all recipe entries and compatible combinations; opaque versus anchored inputs; one/100 case quotas after substitution |
+| 11c — done | Structural recipe compatibility and concrete instantiation | label and `Never` inclusion; variance; shared type/row substitutions and lacks constraints; whole-value draws; all recipe entries and compatible combinations; opaque versus anchored inputs; one/100 case quotas after substitution |
 | 11d | Grounding and deterministic snapshot rounds with batch commits and depth limits | missing producers; grounded and ungrounded cycles; snapshot isolation; new recipes of an existing type; no duplicate work; minimum depth across origins; shallower origins unlock admissions; depth-boundary behavior; stable streams and replay |
 | 11e | Complete law obligations and structured pass/fail/inconclusive results | all subjects and compatible combinations; incompatible subject combinations are inconclusive; structural aliases; narrower result types; failed laws do not revoke recipes; vacuity; final pass admits nothing |
 | 11f | Provenance-aware reports, CLI integration, examples and documentation | producer-to-consumer failure links; replay information; outcome exit codes; complete acceptance example; existing invoice and full suite |

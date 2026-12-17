@@ -1,6 +1,6 @@
-(** Catalogue storage and successful producer batches. Matching, concrete
-    instantiation, depth limits and scheduling are separate stages; the
-    source runner still rejects recipe execution. *)
+(** Catalogue storage, successful producer batches, and the matching of
+    catalogue entries to a spec's requests. Depth limits and scheduling are
+    separate stages; the source runner still rejects recipe execution. *)
 
 module Type : sig
   (** A concrete expanded type, canonicalized for exact structural identity.
@@ -75,17 +75,70 @@ type batch
 type successful_batch
 type unfinished = Failed | Incomplete of { completed : int; required : int }
 
-(** One batch per checked spec instantiation. Draws must name requests of
-    this spec and entries present in [snapshot]. Type/row substitutions and
-    draws are canonicalized for provenance identity; variable IDs must
-    belong to this spec. Matching validates their compatibility in step 11c.
-    Positive quotas only. *)
+(** One compatible combination of entries for a spec's draws. *)
+type plan = {
+  instantiation : instantiation;
+  (** The requests that are not drawn, in source order, with their types
+      after substitution: the generator's input. Unbound variables and rows
+      remain opaque. *)
+  generated : (Spec.request * Scheme.ty) list;
+  (** 100 if anything is generated, including opaque tokens; otherwise 1. *)
+  case_count : int;
+}
+
+(** Why a combination was rejected, other than a conflict between its
+    entries (a variable or row that two entries bind differently). *)
+type obstacle =
+  (** A request that carries no function in the source, but does after
+      substitution, and that no entry can fill: a missing recipe of [ty]. *)
+  | Unfilled of { request : Spec.request; ty : Scheme.ty }
+  (** A generated [some] that substitution left uninhabited, with its
+      substituted type. *)
+  | Emptied of { request : Spec.request; ty : Scheme.ty }
+  (** A drawn request whose variables or rows the entry does not determine,
+      as when [() -> Never] fills [() -> [A]]. *)
+  | Undetermined of Spec.request
+
+type plans =
+  | Plans of plan list
+  (** These function-carrying requests have no entry that serves them, even
+      on their own. *)
+  | Missing of Spec.request list
+  (** Every function-carrying request has entries, but no combination is
+      compatible. The obstacles that rejected combinations met, without
+      duplicates, in the order found; empty when every rejection was a
+      conflict between entries. *)
+  | Incompatible of obstacle list
+
+(** Every compatible combination for [spec] in [snapshot], in enumeration
+    order: requests are drawn in source order, as soon as their type carries
+    a function under the substitution so far; entries in ID order.
+
+    An entry serves a request when their structures agree. Label sets
+    follow polarity (a positive position needs the entry's labels within the
+    request's, a negative one the reverse), as does [Never]. Variables and
+    rows bind exactly to the entry's subterms and leftover fields, which must
+    avoid the row's lacks set, and every occurrence must agree. A spec
+    without draws has exactly one plan. *)
+val plan : t -> Spec.checked -> plans
+
+(** A checked binding type under an instantiation, for [pass_case]. Label
+    variables denote their lower bound at positive positions and their
+    upper bound, if any, at negative ones; empty-list variables become
+    [Never]. Opaque and unresolved variables and rows remain variables, so
+    the result is concrete exactly when the binding's type is. *)
+val binding_type : Spec.checked -> instantiation -> Spec_type.t -> Scheme.ty
+
+(** One batch per checked spec instantiation. Draws must name entries
+    present in [snapshot], and the instantiation must be exactly the plan
+    that matching gives for these draws (in any order). Positive quotas
+    only; the quota is the caller's. *)
 val begin_batch :
   snapshot:t -> spec:Spec.checked -> instantiation:instantiation -> case_count:int -> batch
 
 (** Record one whole passing case, in order. Supply named spec bindings and
-    their instantiated types, obtained from checked metadata (never inferred
-    from runtime closures). Unresolved types and fixtures are excluded.
+    their instantiated types, obtained from checked metadata with
+    [binding_type] (never inferred from runtime closures). Unresolved types and fixtures are excluded.
 
     The caller evaluates all entries/ensures before this call, so closure
     captures are initialized. Only supplied named bindings are candidates;

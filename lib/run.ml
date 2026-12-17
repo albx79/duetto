@@ -167,19 +167,7 @@ module Generator = struct
       rows = Hashtbl.create 8;
     }
 
-  let rec uninhabited_path = function
-    | Scheme.Never | Scheme.Labels [] -> Some []
-    | Scheme.Record (fields, _) ->
-        let rec first = function
-          | [] -> None
-          | (name, ty) :: rest ->
-              (match uninhabited_path ty with
-               | Some path -> Some (name :: path)
-               | None -> first rest)
-        in
-        first fields
-    | Scheme.Num | Scheme.String | Scheme.Var _ | Scheme.Labels _ | Scheme.List _ -> None
-    | Scheme.Function _ -> invariant "function type reached the generator"
+  let uninhabited_path = Scheme.uninhabited_path
 
   let variable context id =
     match Hashtbl.find_opt context.variables id with

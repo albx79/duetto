@@ -838,10 +838,11 @@ let () =
               (fun () -> Eval.apply (Eval.Builtin Duetto.Builtins.Map)
                   [ Eval.List [ Eval.unit ]; lookup program instance "loop" ]));
           test "direct equality reports exhaustion with the supplied context" (fun () ->
-            let rec nested n value = if n = 0 then value else nested (n - 1) (Eval.List [ value ]) in
-            let a = nested 50000 Eval.unit and b = nested 50000 Eval.unit in
+            (* Cyclic, so the comparison overflows any stack size: Gc's
+               stack_limit does not bound native code in OCaml 4.14. *)
+            let rec a = Eval.List [ a ] in
             let at = { Duetto.Position.filename = "compare.duetto"; line = 2; column = 3 } in
-            stack_error "Evaluation at compare.duetto:2:3 ran out of stack" (fun () -> Eval.equal ~at a b));
+            stack_error "Evaluation at compare.duetto:2:3 ran out of stack" (fun () -> Eval.equal ~at a a));
           test "entry guards preserve tail recursion" (fun () ->
             let program, instance = run
                 "count = n -> case n == 0 { 'true -> 0, 'false -> count(n - 1) }"
