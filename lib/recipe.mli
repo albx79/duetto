@@ -1,6 +1,5 @@
-(** Catalogue storage, successful producer batches, and the matching of
-    catalogue entries to a spec's requests. Depth limits and scheduling are
-    separate stages; the source runner still rejects recipe execution. *)
+(** Catalogue storage, matching, depth-limited admission and conservative
+    grounding. Source execution stays gated pending complete law coverage. *)
 
 module Type : sig
   (** A concrete expanded type, canonicalized for exact structural identity.
@@ -42,6 +41,10 @@ type instantiation = {
 
 val no_inputs : instantiation
 
+(** Canonical comparison of type/row assignments and (binding ID, recipe
+    ID) draws, independent of list order and display metadata. *)
+val compare_instantiation : instantiation -> instantiation -> int
+
 type producer = {
   index : int;
   title : string;
@@ -61,6 +64,7 @@ type entry = private {
   ty : Type.t;
   value : Eval.value;
   origins : origin list;
+  depth : int;
 }
 
 (** Persistent catalogues are round snapshots. Commit returns a new one;
@@ -70,6 +74,10 @@ type t
 val empty : t
 val entries : t -> entry list
 val find : t -> id -> entry option
+
+(** Zero without draws; otherwise one plus the greatest current input
+    depth. Actual dependencies are retained, including self-references. *)
+val origin_depth : t -> origin -> int
 
 type batch
 type successful_batch
@@ -154,7 +162,7 @@ val pass_case :
 val fail : batch -> batch
 val finish : batch -> (successful_batch, unfinished) result
 
-type changes = { added : id list; origins_added : id list }
+type changes = { added : id list; origins_added : id list; depths_lowered : id list }
 
 (** Commit successful batches in caller order, then case/binding order.
     Equal concrete types and Duetto-equal values share an ID and retain all
@@ -162,6 +170,39 @@ type changes = { added : id list; origins_added : id list }
     values and IDs are retained, including when a value is drawn and rebound.
     The target must extend the batches' input snapshots; dependencies must
     already exist before this commit. Use one catalogue lineage per run.
-    This storage operation has no depth policy; scheduling must apply that
-    policy before enabling source execution. *)
+    This convenience operation has no practical depth limit. *)
 val commit : t -> successful_batch list -> t * changes
+
+(** Admit within a nonnegative depth limit and relax existing depths to
+    their minimum over origins. Return deferred candidates as opaque batches
+    for reconsideration after later depth improvements, without re-execution.
+    A deeper origin of an existing entry is retained even beyond the limit;
+    it adds neither an entry nor work. Admission and depth relaxation reach
+    a fixed point before returning. Changes list IDs in ascending order. *)
+val admit :
+  max_depth:int -> t -> successful_batch list -> t * changes * successful_batch list
+
+module Grounding : sig
+  type output = { spec : Spec.checked; binding : Core.var; ty : Scheme.ty }
+  type need = { request : Spec.request; producers : output list }
+  type node = { spec : Spec.checked; needs : need list }
+  type gap = { spec : Spec.checked; need : need }
+  type result = {
+    nodes : node list;
+    (** Potential reachability, not proof of a concrete instantiation. *)
+    possible : int list;
+    (** No potentially reachable producer. An empty producer list means
+        no producer; otherwise follow the graph to missing roots/cycles. *)
+    blocked : gap list;
+    (** Ungrounded strongly connected components, in source order. *)
+    cycles : int list list;
+  }
+
+  (** Finite, conservative analysis of checked producer schemas. Forgets
+      shared-variable equalities and correlations through construction chains;
+      it never treats bounded runtime exploration as an impossibility proof.
+      Eligibility and success are decided at runtime. Dynamic draws can add
+      runtime requirements. Reports facts without deciding law exemptions
+      or emitting diagnostics; those are run-outcome policy. *)
+  val analyze : Spec.checked list -> result
+end

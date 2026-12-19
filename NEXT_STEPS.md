@@ -1456,14 +1456,12 @@ and recipe dependencies, including a draw that rebinds an existing entry.
 
 The storage API takes instantiated types from its caller. Converting checked
 types and finding compatible substitutions belongs to 11c; it does not
-guess types from runtime values. Depth limits and improvements, execution
-rounds and runner integration remain for 11d. Source recipe execution stays
-gated until those requirements and law coverage are implemented. Matching
-will extend `Recipe`; scheduling, case execution and reporting stay in `Run`.
+guess types from runtime values. Matching and admission live in `Recipe`;
+scheduling, case execution and reporting stay in `Run`. Source recipe
+execution stays gated until complete law coverage and outcomes are implemented.
 
 **11c is implemented (confirmed design below).** Matching and concrete
-instantiation live in `Recipe`; nothing runs yet, and the source runner
-keeps its gate.
+instantiation live in `Recipe`; the source runner keeps its gate.
 
 1. **Compatibility.** An entry of concrete type E serves a request of type
    T when their structures agree, with records exact unless T has a row
@@ -1505,7 +1503,61 @@ that does not determine its request's variables.
 `Recipe.binding_type` instantiates a checked binding type for
 `pass_case`. `begin_batch` validates its instantiation with the same
 matcher. Grounding, which relates producer types that still contain rigid
-variables to requests, is a different relation and stays in 11d.
+variables to requests, is the separate conservative relation in 11d.
+
+**11d is implemented (conservative grounding selected).**
+
+- `Recipe.Grounding.analyze` builds a finite graph of potential named
+  constructions and recipe requirements. Structural compatibility respects
+  label/`Never` polarity and row lacks, but deliberately forgets repeated
+  variable equalities and correlations between a producer's inputs and
+  outputs. A least fixed point finds potentially reachable specs; blocked
+  requirements retain their producer links, and ungrounded strongly
+  connected components identify cycles without a base case. Direct draw
+  bindings are not construction roots. Unanchored/unresolved binding types
+  cannot seed concrete entries; possible anchoring through requests that
+  become draws is included.
+- Potential reachability is not proof of an executable instantiation or
+  an eligible value. For example, a base `(Num) -> Num` and a transformer
+  `(A) -> A` to `([A]) -> [A]` may leave a consumer of
+  `([String]) -> [String]` statically unresolved. Concrete matching and
+  runtime outcomes handle this. Grounding never uses the depth limit or
+  bounded execution as an impossibility proof. Its structured facts retain
+  law subjects; diagnostic emission and law exemptions remain with 11e's
+  outcome policy, rather than changing the checker or vacuity now.
+- `Recipe.admit` commits successful candidates within an explicit depth
+  limit, computes minimum depths across origins and propagates decreases
+  through admitted dependencies. It returns deferred candidates for later
+  reconsideration. An additional origin of an existing typed value is kept
+  even if that origin exceeds the limit; it creates no new entry. Actual
+  dependencies, including self-references after deduplication, remain intact.
+  Old snapshots remain unchanged. `commit` retains its convenience API for
+  admission without a practical depth bound.
+- `Run.Rounds.file` is the scheduling kernel over a checked core file and
+  its final metadata. It initializes the file once, runs laws first and
+  otherwise uses source/plan order, holds one snapshot for the whole round,
+  and remembers completed instantiations, including failures. Each batch
+  holds its draws fixed and uses the one/100 quota after substitution. A
+  failure discards the whole batch; independent successes still contribute.
+  Deferred successful candidates are reconsidered without running their
+  cases again. Admission stops when neither entries nor lower depths change.
+- Streams use the master seed, spec index, canonical concrete type/row
+  assignments, binding/recipe IDs and case number, via a tagged,
+  length-delimited traversal and the existing deterministic mixer. Round
+  numbers and queue ranks do not enter the key. IDs belong to one catalogue
+  lineage; replay of the same source, seed and limit reconstructs that
+  lineage. Empty instantiations preserve step 10's streams exactly.
+- The kernel returns catalogue snapshots, executions, admission changes,
+  deferred candidates and grounding facts, **not an overall passing test
+  result**. `Run.file`, `Run.source` and the CLI retain the execution gate.
+  `max_depth` is required and nonnegative; its CLI default is still open.
+
+Validation: 27 new tests cover grounding gaps/cycles and conservative
+polymorphism, rows, snapshots, complete combinations, failed batches,
+eligibility, depth boundaries/decreases/deferred admission, law priority,
+substitution-created draws, opaque inputs and replay. Existing runner streams
+and reports are checked for compatibility. `dune test`, `dune build`,
+`git diff --check` and the invoice CLI example pass.
 
 The catalogue should retain structured provenance independent of report
 formatting. The future UI can navigate that data; building the UI or an
@@ -1513,13 +1565,7 @@ event-stream API is not a prerequisite for this step.
 
 ### Policies to settle before their implementation
 
-1. **Grounding.** Matching is settled by the 11c design above. Establish
-   the static grounding analysis before
-   enabling recipes in source programs: potential producers and their
-   dependencies must expose missing producers and ungrounded cycles,
-   including polymorphic constructors. Do not equate absence in a bounded
-   runtime exploration with a proof that no producer can exist.
-2. **Run outcomes and limits.** Define the depth default/configuration and
+1. **Run outcomes and limits.** Define the depth default/configuration and
    an explicit CLI status for inconclusive runs. Keep invalid arguments
    distinct. Incompatible subject combinations are already inconclusive;
    settle the vacuity boundary when some or all marked interfaces have no
@@ -1528,7 +1574,7 @@ event-stream API is not a prerequisite for this step.
    outcome for incompatible law subjects. Consumer caps can wait; any later
    cap must preserve complete law obligations.
 
-### Scheduling implementation details
+### Scheduling implementation details (implemented in 11d)
 
 - Track completed instantiations explicitly. Depth bounds alone do not
   prevent repeatedly executing the same work. Use deterministic execution
@@ -1551,7 +1597,7 @@ partial source semantics or report incomplete law coverage as a pass.
 | 11a — done | Checked spec metadata: final binding types, resolved law marks and subjects, recipe requests and anchored variables | binding types after signature re-checking; immutable snapshots and shared IDs; alias/mark validation; static rigidity; execution gate; existing checker behavior |
 | 11b — done | Catalogue values, production eligibility, typed identity, provenance and staged admission | production/spec closures and transitive captures; nested containers; opaque exclusion; canonical types; duplicate origins; 100 distinct values; failed/incomplete batches; persistent snapshots and rebinding |
 | 11c — done | Structural recipe compatibility and concrete instantiation | label and `Never` inclusion; variance; shared type/row substitutions and lacks constraints; whole-value draws; all recipe entries and compatible combinations; opaque versus anchored inputs; one/100 case quotas after substitution |
-| 11d | Grounding and deterministic snapshot rounds with batch commits and depth limits | missing producers; grounded and ungrounded cycles; snapshot isolation; new recipes of an existing type; no duplicate work; minimum depth across origins; shallower origins unlock admissions; depth-boundary behavior; stable streams and replay |
+| 11d — done | Conservative grounding and deterministic snapshot rounds with batch commits and depth limits | missing producers; grounded and ungrounded cycles; snapshot isolation; new recipes of an existing type; no duplicate work; minimum depth across origins; shallower origins unlock admissions; depth-boundary behavior; stable streams and replay |
 | 11e | Complete law obligations and structured pass/fail/inconclusive results | all subjects and compatible combinations; incompatible subject combinations are inconclusive; structural aliases; narrower result types; failed laws do not revoke recipes; vacuity; final pass admits nothing |
 | 11f | Provenance-aware reports, CLI integration, examples and documentation | producer-to-consumer failure links; replay information; outcome exit codes; complete acceptance example; existing invoice and full suite |
 

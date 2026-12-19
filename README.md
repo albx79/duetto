@@ -212,10 +212,14 @@ Specs now execute over deterministic generated inputs through `Run.source`
 and `duetto-test`, with structured results and replayable reports. The checker
 also retains final spec binding types, recipe requests, anchored variables
 and resolved law subjects (step 11a). It validates law marks and `every`;
-the runner rejects recipe draws and law subjects until catalogue execution
-is implemented. The `Recipe` storage layer now provides production eligibility,
-typed deduplication, construction provenance and admission of complete passing
-batches (step 11b). Matching, scheduling, depth limits and execution integration
-remain later work, along with shrinking, preconditions/discards and broader
-numeric domains. Language extensions include struct unions
+the source runner rejects recipe draws and law subjects until complete law
+coverage and outcomes are implemented. `Recipe` provides production eligibility,
+typed deduplication, construction provenance, compatible instantiations and
+depth-limited admission of complete passing batches (steps 11b–11d).
+Conservative grounding identifies missing producers and ungrounded cycles;
+`Run.Rounds` executes deterministic snapshot rounds, retains completed work
+and reconsiders deferred admissions when depths improve. This kernel returns
+an admission history; overall outcomes and CLI integration remain for 11e–11f.
+Later work includes shrinking, preconditions/discards and broader numeric
+domains. Language extensions include struct unions
 (formal core, section 9.3), whose cases U1 to U5 are already written down.

@@ -126,6 +126,11 @@
  (modules test_recipe)
  (libraries duetto alcotest))
 
+(test
+ (name test_rounds)
+ (modules test_rounds)
+ (libraries duetto alcotest))
+
 ; Every example must parse and lower without warnings; as for test_parser,
 ; the files are passed as arguments.
 (test

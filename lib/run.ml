@@ -52,6 +52,38 @@ module Random = struct
 
   let for_case ~seed ~spec_index ~case_number =
     create (case_seed ~seed ~spec_index ~case_number)
+
+  (* A tagged, length-delimited traversal of the canonical instantiation.
+     Do not use host hashing, printed types, discovery rounds or queue ranks.
+     Recipe IDs identify retained values within one catalogue lineage. *)
+  let instantiation_case_seed ~seed ~spec_index ~case_number (i : Recipe.instantiation) =
+    if Recipe.compare_instantiation i Recipe.no_inputs = 0 then
+      case_seed ~seed ~spec_index ~case_number
+    else begin
+      let state = ref (mix (Int64.add seed 0x726563697065L)) in
+      let integer n = state := mix (Int64.add !state (Int64.add gamma (Int64.of_int n))) in
+      let list f xs = integer (List.length xs); List.iter f xs in
+      let string s = integer (String.length s); String.iter (fun c -> integer (Char.code c)) s in
+      let rec ty = function
+        | Scheme.Num -> integer 0
+        | Scheme.String -> integer 1
+        | Scheme.Never -> integer 2
+        | Scheme.Labels labels -> integer 3; list string labels
+        | Scheme.List t -> integer 4; ty t
+        | Scheme.Record (fields, Scheme.Closed) -> integer 5; list field fields
+        | Scheme.Function (params, result) -> integer 6; list ty params; ty result
+        | Scheme.Var _ | Scheme.Record (_, Scheme.Row_var _) ->
+            invariant "non-concrete instantiation key"
+      and field (name, t) = string name; ty t in
+      list (fun (id, t) -> integer id; ty (Recipe.Type.to_scheme t)) (List.sort compare i.types);
+      list (fun (id, fields) ->
+        integer id;
+        list (fun (name, t) -> field (name, Recipe.Type.to_scheme t)) (List.sort compare fields))
+        (List.sort compare i.rows);
+      list (fun (draw : Recipe.draw) -> integer draw.binding.id; integer (draw.recipe :> int))
+        (List.sort (fun (a : Recipe.draw) b -> compare a.binding.id b.binding.id) i.draws);
+      case_seed ~seed:!state ~spec_index ~case_number
+    end
 end
 
 type some_value = {
@@ -75,18 +107,7 @@ type prepared_spec = {
   rows : row list;
 }
 
-let prepare_spec ~index (core : Core.spec) =
-  if index < 0 then invalid_arg "Run.prepare_spec: negative spec index";
-  (* Checking metadata is available before catalogue execution. Refuse the
-     entire run during preparation, before evaluating even the file. *)
-  let unsupported feature (loc : Core.location) =
-    raise (Diagnostic.Error (Diagnostic.Unsupported_spec_execution {
-      feature; position = loc.start_pos })) in
-  List.iter (function
-    | Core.Every_value (_, _, _, loc) -> unsupported "Law subjects ('every')" loc
-    | Core.Some_value (_, ty, loc) when Scheme.contains_function ty ->
-        unsupported "Recipe draws ('some' of a function-carrying type)" loc
-    | _ -> ()) core.entries;
+let prepare_generated ~index (core : Core.spec) some_values =
   let lacks = Spec.row_lacks core in
   let type_variables = ref [] and rows = ref [] in
   let rec collect = function
@@ -110,13 +131,7 @@ let prepare_spec ~index (core : Core.spec) =
                rows := { id; name = List.assoc_opt id core.row_var_names; lacks = lacks id } :: !rows)
     | Scheme.Function _ -> invariant "function type reached the generator"
   in
-  let some_values =
-    List.filter_map
-      (function
-        | Core.Some_value (var, ty, loc) -> collect ty; Some { var; ty; loc }
-        | Core.Let _ | Core.Ensure _ | Core.Every_value _ -> None)
-      core.entries
-  in
+  List.iter (fun (some : some_value) -> collect some.ty) some_values;
   {
     core;
     index;
@@ -125,6 +140,22 @@ let prepare_spec ~index (core : Core.spec) =
     type_variables = List.rev !type_variables;
     rows = List.rev !rows;
   }
+
+let prepare_spec ~index (core : Core.spec) =
+  if index < 0 then invalid_arg "Run.prepare_spec: negative spec index";
+  (* Keep the public source gate until complete law obligations/outcomes. *)
+  let unsupported feature (loc : Core.location) =
+    raise (Diagnostic.Error (Diagnostic.Unsupported_spec_execution {
+      feature; position = loc.start_pos })) in
+  List.iter (function
+    | Core.Every_value (_, _, _, loc) -> unsupported "Law subjects ('every')" loc
+    | Core.Some_value (_, ty, loc) when Scheme.contains_function ty ->
+        unsupported "Recipe draws ('some' of a function-carrying type)" loc
+    | _ -> ()) core.entries;
+  let some_values = List.filter_map (function
+    | Core.Some_value (var, ty, loc) -> Some { var; ty; loc }
+    | _ -> None) core.entries in
+  prepare_generated ~index core some_values
 
 module Generator = struct
   (* One allocator belongs to a run, not to the process or an individual
@@ -158,10 +189,11 @@ module Generator = struct
     rows : (int, (string * int) list) Hashtbl.t;
   }
 
-  let create ~namespaces ?(seed = default_seed) ~case_number prepared =
+  let create ~namespaces ?(seed = default_seed) ?(instantiation = Recipe.no_inputs) ~case_number prepared =
     {
       prepared;
-      random = Random.for_case ~seed ~spec_index:prepared.index ~case_number;
+      random = Random.create (Random.instantiation_case_seed
+        ~seed ~spec_index:prepared.index ~case_number instantiation);
       namespaces;
       variables = Hashtbl.create 8;
       rows = Hashtbl.create 8;
@@ -302,6 +334,7 @@ type result = {
 type execution_entry =
   | Binding of Core.binding
   | Generate of some_value
+  | Draw of Core.var * Eval.value
   | Ensure of Core.expr * Core.location
 
 type execution_spec = {
@@ -311,7 +344,7 @@ type execution_spec = {
   bindings : Core.binding list;
 }
 
-let prepare_execution prepared =
+let prepare_execution ?(draws = []) prepared =
   let some_values =
     List.fold_left
       (fun vars (some : some_value) -> Eval.Vars.add some.var.id some vars)
@@ -321,8 +354,10 @@ let prepare_execution prepared =
     List.map
       (function
         | Core.Let (var, value) -> Binding { Core.var; value; is_field = false }
-        | Core.Some_value (var, _, _) -> Generate (Eval.Vars.find var.id some_values)
-        | Core.Every_value _ -> invariant "law subject passed runner preparation"
+        | Core.Some_value (var, _, _) | Core.Every_value (var, _, _, _) ->
+            (match List.assoc_opt var.id draws with
+             | Some value -> Draw (var, value)
+             | None -> Generate (Eval.Vars.find var.id some_values))
         | Core.Ensure (expr, loc) -> Ensure (expr, loc))
       prepared.core.entries
   in
@@ -330,23 +365,27 @@ let prepare_execution prepared =
       (function
         | Binding binding -> Some binding.Core.var
         | Generate some -> Some some.var
+        | Draw (var, _) -> Some var
         | Ensure _ -> None)
       entries
   in
   let bindings = List.filter_map (function Binding binding -> Some binding | _ -> None) entries in
   { prepared; entries; locals; bindings }
 
-let run_case program outer ~namespaces ~seed ~case_number executable =
+let run_case ?(instantiation = Recipe.no_inputs) program outer ~namespaces ~seed ~case_number executable =
   let inputs = ref [] in
   let fail problem = Error { case_number; inputs = List.rev !inputs; problem } in
   try
     let env = Eval.Env.allocate outer executable.locals in
     Eval.install_lambdas program env executable.bindings;
-    let generator = Generator.create ~namespaces ~seed ~case_number executable.prepared in
+    let generator = Generator.create ~namespaces ~seed ~instantiation ~case_number executable.prepared in
     let rec entries = function
-      | [] -> Ok ()
+      | [] -> Ok (env, List.rev !inputs)
       | Binding binding :: rest ->
           Eval.initialize_binding program env binding;
+          entries rest
+      | Draw (var, value) :: rest ->
+          Eval.Env.initialize env var value;
           entries rest
       | Generate some :: rest ->
           (match Generator.generate generator some with
@@ -372,7 +411,7 @@ let run_spec program outer ~namespaces ~seed executable =
   in
   let rec cases case_number =
     match run_case program outer ~namespaces ~seed ~case_number executable with
-    | Ok () ->
+    | Ok _ ->
         if case_number = prepared.case_count then result case_number case_number Passed
         else cases (case_number + 1)
     | Error failure -> result case_number (case_number - 1) (Failed failure)
@@ -404,6 +443,110 @@ let source ?seed ?(on_warnings = fun _ -> ()) lexbuf =
   on_warnings warnings;
   let run = file ?seed core in
   { run; warnings }
+
+module Rounds = struct
+  type execution = {
+    checked : Spec.checked;
+    plan : Recipe.plan;
+    result : spec_result;
+  }
+  type round = {
+    number : int;
+    snapshot : Recipe.t;
+    executions : execution list;
+    changes : Recipe.changes;
+  }
+  type result = {
+    seed : int64;
+    max_depth : int;
+    grounding : Recipe.Grounding.result;
+    catalogue : Recipe.t;
+    rounds : round list;
+    deferred : Recipe.successful_batch list;
+  }
+
+  module Completed = Set.Make (struct
+    type t = int * Recipe.instantiation
+    let compare (a, x) (b, y) =
+      let c = Int.compare a b in
+      if c = 0 then Recipe.compare_instantiation x y else c
+  end)
+
+  let execute program outer ~namespaces ~seed ~snapshot (checked : Spec.checked) (plan : Recipe.plan) =
+    let some_values = List.map (fun ((r : Spec.request), ty) ->
+      { var = r.binding; loc = r.loc; ty }) plan.generated in
+    let prepared = prepare_generated ~index:checked.index checked.core some_values in
+    let draws = List.map (fun (draw : Recipe.draw) ->
+      let entry = Option.get (Recipe.find snapshot draw.recipe) in
+      draw.binding.id, entry.value) plan.instantiation.draws in
+    let executable = prepare_execution ~draws prepared in
+    let batch = Recipe.begin_batch ~snapshot ~spec:checked
+        ~instantiation:plan.instantiation ~case_count:plan.case_count in
+    let result attempted_cases completed_cases outcome =
+      { checked; plan; result = { spec = checked.core; case_count = plan.case_count;
+                                 attempted_cases; completed_cases; outcome } } in
+    let rec cases case_number batch =
+      let outcome = run_case ~instantiation:plan.instantiation program outer
+          ~namespaces ~seed ~case_number executable in
+      let outcome = match outcome with
+        | Error failure -> Error failure
+        | Ok (env, inputs) ->
+            let values = List.map (fun (var, ty) ->
+              var, Recipe.binding_type checked plan.instantiation ty, Eval.Env.find env var)
+              checked.bindings in
+            let generated = List.map (fun (input : input) ->
+              { Recipe.binding = input.var; ty = input.ty; value = input.value }) inputs in
+            (try Ok (fst (Recipe.pass_case batch ~inputs:generated ~values))
+             with Diagnostic.Error error ->
+               Error { case_number; inputs; problem = Runtime_error error }) in
+      match outcome with
+      | Error failure ->
+          ignore (Recipe.fail batch);
+          result case_number (case_number - 1) (Failed failure), None
+      | Ok batch when case_number = plan.case_count ->
+          (match Recipe.finish batch with
+           | Ok successful -> result case_number case_number Passed, Some successful
+           | Error _ -> invariant "completed instantiation has an unfinished batch")
+      | Ok batch -> cases (case_number + 1) batch in
+    cases 1 batch
+
+  let file ?(seed = default_seed) ~max_depth (core : Core.file) checked =
+    if max_depth < 0 then invalid_arg "Run.Rounds.file: negative depth limit";
+    if List.length checked <> List.length core.specs
+       || not (List.for_all2 (fun (spec : Spec.checked) (index, core) ->
+         spec.index = index && spec.core = core) checked (List.mapi (fun i s -> i, s) core.specs)) then
+      invalid_arg "Run.Rounds.file: checked metadata does not match the file";
+    let grounding = Recipe.Grounding.analyze checked in
+    let program = Eval.prepare core in
+    let instance = Eval.file program in
+    let namespaces = Generator.create_namespaces () in
+    (* Laws first, then source order; never gate consumers on law results. *)
+    let ordered = List.stable_sort (fun (a : Spec.checked) b ->
+      Bool.compare (a.subjects = []) (b.subjects = [])) checked in
+    let rec rounds number snapshot completed deferred history =
+      let executions = ref [] and successful = ref [] and completed = ref completed in
+      List.iter (fun (spec : Spec.checked) ->
+        match Recipe.plan snapshot spec with
+        | Recipe.Missing _ | Recipe.Incompatible _ -> ()
+        | Recipe.Plans plans ->
+            List.iter (fun (plan : Recipe.plan) ->
+              let key = spec.index, plan.instantiation in
+              if not (Completed.mem key !completed) then begin
+                let execution, batch = execute program instance.env
+                    ~namespaces ~seed ~snapshot spec plan in
+                completed := Completed.add key !completed;
+                executions := execution :: !executions;
+                Option.iter (fun batch -> successful := batch :: !successful) batch
+              end) plans) ordered;
+      let catalogue, changes, deferred =
+        Recipe.admit ~max_depth snapshot (deferred @ List.rev !successful) in
+      let round = { number; snapshot; executions = List.rev !executions; changes } in
+      let history = round :: history in
+      if changes.added = [] && changes.depths_lowered = [] then
+        { seed; max_depth; grounding; catalogue; rounds = List.rev history; deferred }
+      else rounds (number + 1) catalogue !completed deferred history in
+    rounds 0 Recipe.empty Completed.empty [] []
+end
 
 module Report = struct
   (* Names belong to a single case, never to raw namespace numbers or to

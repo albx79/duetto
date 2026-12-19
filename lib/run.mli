@@ -16,6 +16,12 @@ module Random : sig
       case number. The derivation is documented in run.ml. *)
   val case_seed : seed:int64 -> spec_index:int -> case_number:int -> int64
   val for_case : seed:int64 -> spec_index:int -> case_number:int -> t
+
+  (** Streams keyed by spec, canonical assignments, draw IDs and case.
+      Independent of rounds/queue positions; an empty instantiation gives
+      exactly [case_seed]. IDs belong to one deterministic catalogue lineage. *)
+  val instantiation_case_seed :
+    seed:int64 -> spec_index:int -> case_number:int -> Recipe.instantiation -> int64
 end
 
 type some_value = private {
@@ -66,7 +72,8 @@ module Generator : sig
 
   (** A fresh context per case. Creation samples no values or row shapes. *)
   val create :
-    namespaces:namespaces -> ?seed:int64 -> case_number:int -> prepared_spec -> t
+    namespaces:namespaces -> ?seed:int64 -> ?instantiation:Recipe.instantiation ->
+    case_number:int -> prepared_spec -> t
 
   (** Generate a prepared binding in this context's spec. Empty label sets
       and required Never types return structured errors. A list with an
@@ -133,6 +140,40 @@ type source_result = {
 val source :
   ?seed:int64 -> ?on_warnings:(Diagnostic.warning list -> unit) ->
   Lexing.lexbuf -> source_result
+
+module Rounds : sig
+  type execution = {
+    checked : Spec.checked;
+    plan : Recipe.plan;
+    result : spec_result;
+  }
+  type round = {
+    number : int;
+    snapshot : Recipe.t;
+    executions : execution list;
+    changes : Recipe.changes;
+  }
+  type result = {
+    seed : int64;
+    max_depth : int;
+    grounding : Recipe.Grounding.result;
+    catalogue : Recipe.t;
+    rounds : round list;
+    deferred : Recipe.successful_batch list;
+  }
+
+  (** Scheduling kernel over a checked file and its matching final metadata.
+      Initialize once; execute each compatible instantiation once, with
+      fixed draws for its whole quota and laws first within each snapshot.
+      Commit whole successful batches at round end, reconsider deferred
+      admissions after depth improvements, and stop at the admission fixed
+      point. [max_depth] is explicit and nonnegative; CLI defaults come later.
+
+      This result is an admission history, NOT an overall passing test run.
+      Final law obligations, vacuity and outcome policy belong to 11e.
+      Public [file]/[source] remain gated until that integration is complete. *)
+  val file : ?seed:int64 -> max_depth:int -> Core.file -> Spec.checked list -> result
+end
 
 module Report : sig
   (** Render generated data as Duetto expressions. Non-integral numbers use
