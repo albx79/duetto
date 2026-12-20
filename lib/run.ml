@@ -472,7 +472,7 @@ module Rounds = struct
       if c = 0 then Recipe.compare_instantiation x y else c
   end)
 
-  let execute program outer ~namespaces ~seed ~snapshot (checked : Spec.checked) (plan : Recipe.plan) =
+  let execute ?(admit = true) program outer ~namespaces ~seed ~snapshot (checked : Spec.checked) (plan : Recipe.plan) =
     let some_values = List.map (fun ((r : Spec.request), ty) ->
       { var = r.binding; loc = r.loc; ty }) plan.generated in
     let prepared = prepare_generated ~index:checked.index checked.core some_values in
@@ -490,6 +490,7 @@ module Rounds = struct
           ~namespaces ~seed ~case_number executable in
       let outcome = match outcome with
         | Error failure -> Error failure
+        | Ok _ when not admit -> Ok batch
         | Ok (env, inputs) ->
             let values = List.map (fun (var, ty) ->
               var, Recipe.binding_type checked plan.instantiation ty, Eval.Env.find env var)
@@ -503,6 +504,8 @@ module Rounds = struct
       | Error failure ->
           ignore (Recipe.fail batch);
           result case_number (case_number - 1) (Failed failure), None
+      | Ok _ when case_number = plan.case_count && not admit ->
+          result case_number case_number Passed, None
       | Ok batch when case_number = plan.case_count ->
           (match Recipe.finish batch with
            | Ok successful -> result case_number case_number Passed, Some successful
@@ -510,13 +513,14 @@ module Rounds = struct
       | Ok batch -> cases (case_number + 1) batch in
     cases 1 batch
 
-  let file ?(seed = default_seed) ~max_depth (core : Core.file) checked =
+  let validate ~max_depth (core : Core.file) checked =
     if max_depth < 0 then invalid_arg "Run.Rounds.file: negative depth limit";
     if List.length checked <> List.length core.specs
        || not (List.for_all2 (fun (spec : Spec.checked) (index, core) ->
          spec.index = index && spec.core = core) checked (List.mapi (fun i s -> i, s) core.specs)) then
-      invalid_arg "Run.Rounds.file: checked metadata does not match the file";
-    let grounding = Recipe.Grounding.analyze checked in
+      invalid_arg "Run.Rounds.file: checked metadata does not match the file"
+
+  let run ~seed ~max_depth ~grounding (core : Core.file) checked =
     let program = Eval.prepare core in
     let instance = Eval.file program in
     let namespaces = Generator.create_namespaces () in
@@ -545,7 +549,170 @@ module Rounds = struct
       if changes.added = [] && changes.depths_lowered = [] then
         { seed; max_depth; grounding; catalogue; rounds = List.rev history; deferred }
       else rounds (number + 1) catalogue !completed deferred history in
-    rounds 0 Recipe.empty Completed.empty [] []
+    let result = rounds 0 Recipe.empty Completed.empty [] [] in
+    result, (program, instance, namespaces)
+
+  let file ?(seed = default_seed) ~max_depth core checked =
+    validate ~max_depth core checked;
+    let grounding = Recipe.Grounding.analyze checked in
+    fst (run ~seed ~max_depth ~grounding core checked)
+end
+
+module Catalogue = struct
+  type outcome = Pass | Fail | Inconclusive
+  type subject = { request : Spec.request; recipes : Recipe.id list }
+  type obligation = {
+    subjects : Recipe.draw list;
+    plans : Recipe.plans;
+    executions : Rounds.execution list;
+  }
+  type coverage = {
+    subjects : subject list;
+    obligations : obligation list;
+    unmatched : Recipe.draw list;
+    vacuous : bool;
+  }
+  type assumption = { recipe : Recipe.id; law : int }
+  type spec_result = {
+    checked : Spec.checked;
+    executions : Rounds.execution list;
+    plans : Recipe.plans;
+    missing : Recipe.plan list;
+    coverage : coverage option;
+    assumptions : assumption list;
+    outcome : outcome;
+  }
+  type result = {
+    admission : Rounds.result;
+    final_executions : Rounds.execution list;
+    specs : spec_result list;
+    warnings : Diagnostic.warning list;
+    outcome : outcome;
+  }
+
+  let same_execution (plan : Recipe.plan) (execution : Rounds.execution) =
+    Recipe.compare_instantiation plan.instantiation execution.plan.instantiation = 0
+
+  let complete (obligation : obligation) = match obligation.plans with
+    | Recipe.Plans plans -> List.for_all (fun plan ->
+        List.exists (same_execution plan) obligation.executions) plans
+    | Recipe.Missing _ | Recipe.Incompatible _ -> false
+
+  let coverage catalogue (spec : Spec.checked) executions =
+    let subjects = List.map (fun request ->
+      { request; recipes = List.map (fun (entry : Recipe.entry) -> entry.id)
+          (Recipe.candidates catalogue spec request) }) spec.subjects in
+    let combinations = Recipe.subject_combinations catalogue spec in
+    let obligations = List.map (fun subjects ->
+      let plans = Recipe.plan ~fixed:subjects catalogue spec in
+      let executions = match plans with
+        | Recipe.Plans plans -> List.filter (fun execution ->
+            List.exists (fun plan -> same_execution plan execution) plans) executions
+        | Recipe.Missing _ | Recipe.Incompatible _ -> [] in
+      { subjects; plans; executions }) combinations in
+    let unmatched = List.concat_map (fun subject ->
+      List.filter_map (fun recipe ->
+        let draw = { Recipe.binding = subject.request.binding; recipe } in
+        if List.exists (fun draws -> List.mem draw draws) combinations then None else Some draw)
+        subject.recipes) subjects in
+    { subjects; obligations; unmatched;
+      vacuous = List.for_all (fun subject -> subject.recipes = []) subjects }
+
+  let unchecked (coverage : coverage) =
+    coverage.unmatched @ List.concat_map (fun obligation ->
+      if complete obligation then [] else obligation.subjects) coverage.obligations
+
+  let assess checked (admission : Rounds.result) final_executions =
+    let executions = List.concat_map (fun (round : Rounds.round) -> round.executions)
+        admission.rounds @ final_executions in
+    let specs = List.map (fun (spec : Spec.checked) ->
+      let executions = List.filter (fun (e : Rounds.execution) -> e.checked.index = spec.index) executions in
+      let plans = Recipe.plan admission.catalogue spec in
+      let missing = match plans with
+        | Recipe.Plans plans -> List.filter (fun plan ->
+            not (List.exists (same_execution plan) executions)) plans
+        | Recipe.Missing _ | Recipe.Incompatible _ -> [] in
+      let coverage = if spec.subjects = [] then None
+        else Some (coverage admission.catalogue spec executions) in
+      let failed = List.exists (fun (e : Rounds.execution) ->
+        match e.result.outcome with Failed _ -> true | Passed -> false) executions in
+      let sufficient = match coverage with
+        | None -> executions <> [] && missing = []
+        | Some c -> c.vacuous || (c.unmatched = [] && List.for_all complete c.obligations) in
+      { checked = spec; executions; plans; missing; coverage; assumptions = [];
+        outcome = if failed then Fail else if sufficient then Pass else Inconclusive }) checked in
+    let unchecked = List.concat_map (fun spec -> match spec.coverage with
+      | None -> []
+      | Some coverage -> List.map (fun (draw : Recipe.draw) ->
+          { recipe = draw.recipe; law = spec.checked.index }) (unchecked coverage)) specs
+      |> List.sort_uniq compare in
+    let specs = List.map (fun spec ->
+      let assumptions = List.filter (fun assumption ->
+        List.exists (fun (execution : Rounds.execution) ->
+          List.exists (fun (draw : Recipe.draw) -> draw.recipe = assumption.recipe)
+            execution.plan.instantiation.draws) spec.executions) unchecked in
+      { spec with assumptions }) specs in
+    let warnings = List.filter_map (fun spec -> match spec.coverage with
+      | Some { vacuous = true; _ } -> Some (Diagnostic.Vacuous_law {
+          title = spec.checked.core.title; position = spec.checked.core.loc.start_pos })
+      | _ -> None) specs in
+    let outcome = if List.exists (fun (spec : spec_result) -> spec.outcome = Fail) specs then Fail
+      else if List.exists (fun (spec : spec_result) -> spec.outcome = Inconclusive) specs then Inconclusive else Pass in
+    { admission; final_executions; specs; warnings; outcome }
+
+  let check_grounding (grounding : Recipe.Grounding.result) =
+    (* Law gaps are obligations, not preparation errors. This includes a
+       law with one missing interface or a missing auxiliary recipe: its
+       actual subject sets decide vacuity/inconclusive after admission.
+       Ordinary specs still reject proven impossible producer graphs. *)
+    match List.find_opt (fun (gap : Recipe.Grounding.gap) -> gap.spec.subjects = []) grounding.blocked with
+    | None -> ()
+    | Some gap ->
+        let spec = gap.spec in
+        let ty = Scheme.to_strings
+            ~type_name:(fun id -> List.assoc_opt id spec.core.type_var_names)
+            ~row_name:(fun id -> List.assoc_opt id spec.core.row_var_names)
+            [Scheme.of_ty gap.need.request.ty] |> List.hd in
+        let producers = List.map (fun (output : Recipe.Grounding.output) ->
+          { Diagnostic.spec = output.spec.core.title; at = output.binding.loc.start_pos }) gap.need.producers in
+        raise (Diagnostic.Error (Diagnostic.Ungrounded_recipe {
+          spec_title = spec.core.title; ty; position = gap.need.request.loc.start_pos; producers }))
+
+  let final_pass ~seed ~catalogue ~previous ~namespaces program outer checked =
+    let completed = List.fold_left (fun completed (e : Rounds.execution) ->
+      Rounds.Completed.add (e.checked.index, e.plan.instantiation) completed)
+      Rounds.Completed.empty previous in
+    let completed = ref completed in
+    List.concat_map (fun (spec : Spec.checked) ->
+      if spec.subjects = [] then [] else
+      match Recipe.plan catalogue spec with
+      | Recipe.Missing _ | Recipe.Incompatible _ -> []
+      | Recipe.Plans plans -> List.filter_map (fun (plan : Recipe.plan) ->
+          let key = spec.index, plan.instantiation in
+          if Rounds.Completed.mem key !completed then None else begin
+            let execution, _ = Rounds.execute ~admit:false program outer
+                ~namespaces ~seed ~snapshot:catalogue spec plan in
+            completed := Rounds.Completed.add key !completed;
+            Some execution
+          end) plans) checked
+
+  let file ?(seed = default_seed) ~max_depth core checked =
+    Rounds.validate ~max_depth core checked;
+    let grounding = Recipe.Grounding.analyze checked in
+    check_grounding grounding;
+    let admission, (program, instance, namespaces) = Rounds.run ~seed ~max_depth ~grounding core checked in
+    let previous = List.concat_map (fun (r : Rounds.round) -> r.executions) admission.rounds in
+    let final_executions = final_pass ~seed ~catalogue:admission.catalogue ~previous
+        ~namespaces program instance.env checked in
+    assess checked admission final_executions
+
+  type source_result = { run : result; warnings : Diagnostic.warning list }
+
+  let source ?seed ~max_depth lexbuf =
+    let core, lowering_warnings = Lower.file (Parse.parse lexbuf) in
+    let checked = Check.file core in
+    let run = file ?seed ~max_depth core checked.specs in
+    { run; warnings = lowering_warnings @ checked.warnings @ run.warnings }
 end
 
 module Report = struct

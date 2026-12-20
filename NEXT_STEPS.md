@@ -1457,8 +1457,9 @@ and recipe dependencies, including a draw that rebinds an existing entry.
 The storage API takes instantiated types from its caller. Converting checked
 types and finding compatible substitutions belongs to 11c; it does not
 guess types from runtime values. Matching and admission live in `Recipe`;
-scheduling, case execution and reporting stay in `Run`. Source recipe
-execution stays gated until complete law coverage and outcomes are implemented.
+scheduling, case execution and reporting stay in `Run`. Complete source
+execution is available through `Run.Catalogue.source` (11e); the legacy
+source/CLI entry point keeps its gate until 11f's reporting integration.
 
 **11c is implemented (confirmed design below).** Matching and concrete
 instantiation live in `Recipe`; the source runner keeps its gate.
@@ -1523,8 +1524,8 @@ variables to requests, is the separate conservative relation in 11d.
   `([String]) -> [String]` statically unresolved. Concrete matching and
   runtime outcomes handle this. Grounding never uses the depth limit or
   bounded execution as an impossibility proof. Its structured facts retain
-  law subjects; diagnostic emission and law exemptions remain with 11e's
-  outcome policy, rather than changing the checker or vacuity now.
+  law subjects; 11e's complete runner applies preparation diagnostics and
+  runtime law outcomes to these facts.
 - `Recipe.admit` commits successful candidates within an explicit depth
   limit, computes minimum depths across origins and propagates decreases
   through admitted dependencies. It returns deferred candidates for later
@@ -1559,20 +1560,69 @@ substitution-created draws, opaque inputs and replay. Existing runner streams
 and reports are checked for compatibility. `dune test`, `dune build`,
 `git diff --check` and the invoice CLI example pass.
 
+**11e is implemented (vacuity rule confirmed).**
+
+- A law is **vacuous only when all its marked subject sets are empty**.
+  It warns that it checked nothing and does not prevent a pass. If any
+  subject exists, missing partners or auxiliary recipes make its unfinished
+  obligations inconclusive. This includes `Ordering(Num)` with no `Eq`,
+  as well as `Ordering(Num)` with only `Eq(String)`. A successful compatible
+  subset cannot hide other subjects that remain unchecked. This decision is
+  recorded here without rewriting `doc/SPEC.md` in this sub-step.
+- `Recipe.candidates` finds individually applicable subjects using the
+  existing matcher. `subject_combinations` enumerates compatible tuples of
+  marked subjects independently of auxiliaries. Variables skipped by a
+  positive `Never` are retained for later anchoring. `Recipe.plan ~fixed`
+  then finds all complete instantiations of each tuple, or retains why none
+  exists. Source-order matching and the 11c compatibility rules are unchanged.
+- `Run.Catalogue.file` and `.source` provide complete structured execution.
+  They run admission rounds, finish outstanding laws against the final
+  snapshot without staging or admitting values, then assess coverage.
+  Successful and failed completed instantiations are never repeated.
+  The initialized evaluator and namespace allocator are reused throughout.
+  The `final_pass` kernel also supports an existing initialized context.
+- Each law retains its candidate sets, subject tuples, complete plans and
+  executions, unmatched subjects and vacuity status. A tuple without usable
+  auxiliaries remains an obligation. Aliases do not distinguish applicability;
+  narrower label results are included. Nested interface values are not
+  discovered by projection. Additional origins and depth-blocked candidates
+  create no additional obligations.
+- Spec and run outcomes are `Pass`, `Fail` or `Inconclusive`. An actual
+  execution failure takes precedence over coverage gaps; the gaps remain
+  available in the result. Unexecuted ordinary specs prevent a pass.
+  Consumers retain links to drawn entries whose laws remain unchecked,
+  while keeping their own execution outcome separate. Law failures never
+  retract recipes or independent successful batches.
+- The complete runner raises `Ungrounded_recipe` for proven grounding gaps
+  in **ordinary specs**, before file initialization. Law grounding gaps stay
+  in the structured admission data and are assessed from actual subjects
+  after admission, including missing auxiliary recipes. This keeps such laws
+  inconclusive or vacuous under the confirmed rule, rather than rejecting
+  them before those subject sets exist. Conservative uncertainty still goes
+  to runtime; `Check.file` remains the type/initialization-order checker.
+- `Diagnostic.Vacuous_law` supplies the runtime warning. The new source API
+  returns lowering/checking warnings followed by vacuity warnings. Depth
+  remains an explicit nonnegative argument. The legacy `Run.file` /
+  `Run.source`, CLI reports and exit codes remain unchanged pending 11f.
+
+Validation: 30 new catalogue execution tests and one additional matching
+test cover full and partial coverage, missing partners and auxiliaries,
+vacuity, aliases, label subtyping, generation gaps, precedence, consumer
+assumptions, preparation errors, depth boundaries, final-pass non-admission
+and replay. `dune test`, `dune build`, `git diff --check` and the invoice CLI
+example pass.
+
 The catalogue should retain structured provenance independent of report
 formatting. The future UI can navigate that data; building the UI or an
 event-stream API is not a prerequisite for this step.
 
 ### Policies to settle before their implementation
 
-1. **Run outcomes and limits.** Define the depth default/configuration and
-   an explicit CLI status for inconclusive runs. Keep invalid arguments
-   distinct. Incompatible subject combinations are already inconclusive;
-   settle the vacuity boundary when some or all marked interfaces have no
-   candidates, and distinguish missing subjects from missing auxiliary
-   inputs. Align static grounding diagnostics with the decided runtime
-   outcome for incompatible law subjects. Consumer caps can wait; any later
-   cap must preserve complete law obligations.
+1. **CLI limits and statuses (11f).** Define the depth default/configuration
+   and an explicit CLI status for inconclusive runs. Keep invalid arguments
+   distinct. Outcome precedence, vacuity and grounding treatment are settled
+   above. Consumer caps can wait; any later cap must preserve complete law
+   obligations.
 
 ### Scheduling implementation details (implemented in 11d)
 
@@ -1598,7 +1648,7 @@ partial source semantics or report incomplete law coverage as a pass.
 | 11b — done | Catalogue values, production eligibility, typed identity, provenance and staged admission | production/spec closures and transitive captures; nested containers; opaque exclusion; canonical types; duplicate origins; 100 distinct values; failed/incomplete batches; persistent snapshots and rebinding |
 | 11c — done | Structural recipe compatibility and concrete instantiation | label and `Never` inclusion; variance; shared type/row substitutions and lacks constraints; whole-value draws; all recipe entries and compatible combinations; opaque versus anchored inputs; one/100 case quotas after substitution |
 | 11d — done | Conservative grounding and deterministic snapshot rounds with batch commits and depth limits | missing producers; grounded and ungrounded cycles; snapshot isolation; new recipes of an existing type; no duplicate work; minimum depth across origins; shallower origins unlock admissions; depth-boundary behavior; stable streams and replay |
-| 11e | Complete law obligations and structured pass/fail/inconclusive results | all subjects and compatible combinations; incompatible subject combinations are inconclusive; structural aliases; narrower result types; failed laws do not revoke recipes; vacuity; final pass admits nothing |
+| 11e — done | Complete law obligations and structured pass/fail/inconclusive results | all subjects and compatible combinations; incompatible subject combinations are inconclusive; structural aliases; narrower result types; failed laws do not revoke recipes; vacuity only with no subjects at all; final pass admits nothing |
 | 11f | Provenance-aware reports, CLI integration, examples and documentation | producer-to-consumer failure links; replay information; outcome exit codes; complete acceptance example; existing invoice and full suite |
 
 ### First complete acceptance example

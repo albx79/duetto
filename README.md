@@ -211,15 +211,18 @@ and the core evaluator preserves structural equality and function identity.
 Specs now execute over deterministic generated inputs through `Run.source`
 and `duetto-test`, with structured results and replayable reports. The checker
 also retains final spec binding types, recipe requests, anchored variables
-and resolved law subjects (step 11a). It validates law marks and `every`;
-the source runner rejects recipe draws and law subjects until complete law
-coverage and outcomes are implemented. `Recipe` provides production eligibility,
+and resolved law subjects (step 11a). It validates law marks and `every`.
+`Recipe` provides production eligibility,
 typed deduplication, construction provenance, compatible instantiations and
 depth-limited admission of complete passing batches (steps 11b–11d).
 Conservative grounding identifies missing producers and ungrounded cycles;
 `Run.Rounds` executes deterministic snapshot rounds, retains completed work
-and reconsiders deferred admissions when depths improve. This kernel returns
-an admission history; overall outcomes and CLI integration remain for 11e–11f.
+and reconsiders deferred admissions when depths improve. `Run.Catalogue.source`
+adds complete law coverage and structured pass/fail/inconclusive outcomes
+(step 11e), with an explicit `max_depth` argument. Laws are vacuous, with a
+warning, only when all subject sets are empty; partial coverage is inconclusive.
+The legacy source runner and `duetto-test` keep their recipe execution gate
+until provenance reports and CLI integration in 11f.
 Later work includes shrinking, preconditions/discards and broader numeric
 domains. Language extensions include struct unions
 (formal core, section 9.3), whose cases U1 to U5 are already written down.

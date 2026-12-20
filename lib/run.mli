@@ -170,9 +170,76 @@ module Rounds : sig
       point. [max_depth] is explicit and nonnegative; CLI defaults come later.
 
       This result is an admission history, NOT an overall passing test run.
-      Final law obligations, vacuity and outcome policy belong to 11e.
-      Public [file]/[source] remain gated until that integration is complete. *)
+      Use [Catalogue.file] for final law coverage and overall outcomes. *)
   val file : ?seed:int64 -> max_depth:int -> Core.file -> Spec.checked list -> result
+end
+
+module Catalogue : sig
+  type outcome = Pass | Fail | Inconclusive
+  type subject = { request : Spec.request; recipes : Recipe.id list }
+  type obligation = {
+    subjects : Recipe.draw list;
+    (** Complete instantiations with this fixed subject tuple, or why none
+        exists. Auxiliary requests and generation cannot erase the tuple. *)
+    plans : Recipe.plans;
+    executions : Rounds.execution list;
+  }
+  type coverage = {
+    subjects : subject list;
+    obligations : obligation list;
+    (** Individually applicable subjects with no compatible subject tuple. *)
+    unmatched : Recipe.draw list;
+    (** True exactly when ALL subject sets are empty. *)
+    vacuous : bool;
+  }
+  type assumption = { recipe : Recipe.id; law : int }
+  type spec_result = {
+    checked : Spec.checked;
+    executions : Rounds.execution list;
+    plans : Recipe.plans;
+    missing : Recipe.plan list;
+    coverage : coverage option;
+    (** Drawn entries with incomplete law coverage, for provenance reports.
+        [law] is the checked spec's index. Does not change a successful
+        consumer's own outcome; incomplete laws affect the whole run. *)
+    assumptions : assumption list;
+    outcome : outcome;
+  }
+  type result = {
+    admission : Rounds.result;
+    final_executions : Rounds.execution list;
+    specs : spec_result list;
+    warnings : Diagnostic.warning list;
+    outcome : outcome;
+  }
+
+  (** Complete recipe-aware execution. Proven grounding gaps in ordinary
+      specs raise Ungrounded_recipe before initialization. Law gaps are
+      assessed against the final catalogue: no subjects is vacuous with a
+      warning; any unchecked subject or tuple is inconclusive. Every full
+      instantiation must run, including all compatible auxiliary choices.
+
+      A final law pass executes outstanding work without staging/admission.
+      Failed executions take precedence over incomplete coverage; recipes
+      and successful independent batches remain admitted. [max_depth] is
+      explicit; CLI defaults, reports and exit codes belong to 11f. *)
+  val file : ?seed:int64 -> max_depth:int -> Core.file -> Spec.checked list -> result
+
+  (** Final-pass kernel for an existing initialized execution context.
+      Reuse the run's namespace allocator. [previous] includes successful
+      and failed executions; neither is repeated. Returns only newly run
+      laws, without staging any values or changing the supplied catalogue. *)
+  val final_pass :
+    seed:int64 -> catalogue:Recipe.t -> previous:Rounds.execution list ->
+    namespaces:Generator.namespaces -> Eval.program -> Eval.Env.t ->
+    Spec.checked list -> Rounds.execution list
+
+  type source_result = { run : result; warnings : Diagnostic.warning list }
+
+  (** Parse/lower/check and execute once. The combined warnings include
+      vacuous laws after admission. The legacy source/CLI entry point keeps
+      its gate until the new report and exit-status integration in 11f. *)
+  val source : ?seed:int64 -> max_depth:int -> Lexing.lexbuf -> source_result
 end
 
 module Report : sig

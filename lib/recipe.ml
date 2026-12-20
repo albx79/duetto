@@ -247,14 +247,45 @@ let search ?(note = ignore) (spec : Spec.checked) ~choose =
   in
   go no_substitution []
 
-let plan catalogue (spec : Spec.checked) =
+let candidates catalogue (spec : Spec.checked) (request : Spec.request) =
+  let lacks = Spec.row_lacks spec.core in
+  List.filter (fun (entry : entry) ->
+    match serves lacks no_substitution ~positive:true entry.ty request.ty with
+    | _ -> true
+    | exception Mismatch -> false) (entries catalogue)
+
+let subject_combinations catalogue (spec : Spec.checked) =
+  let lacks = Spec.row_lacks spec.core in
+  let rec combine substitution draws = function
+    | [] -> [List.rev draws]
+    | (request : Spec.request) :: rest ->
+        List.concat_map (fun (entry : entry) ->
+          match serves lacks substitution ~positive:true entry.ty request.ty with
+          | s -> combine s ({ binding = request.binding; recipe = entry.id } :: draws) rest
+          | exception Mismatch -> []) (entries catalogue) in
+  (* Do not require all variables to be determined yet: an auxiliary draw
+     may anchor variables skipped by a subject's positive Never. *)
+  combine no_substitution [] spec.subjects
+
+let plan ?(fixed = []) catalogue (spec : Spec.checked) =
   let entries = entries catalogue in
+  let seen = ref [] in
+  List.iter (fun (draw : draw) ->
+    if List.mem draw.binding.id !seen
+       || not (List.exists (fun (r : Spec.request) -> r.binding = draw.binding) spec.requests)
+       || Option.is_none (find catalogue draw.recipe) then
+      invalid_arg "Recipe.plan: invalid fixed draw";
+    seen := draw.binding.id :: !seen) fixed;
+  let choose (request : Spec.request) = match List.find_opt (fun (draw : draw) ->
+    draw.binding.id = request.binding.id) fixed with
+    | None -> entries
+    | Some draw -> [Option.get (find catalogue draw.recipe)] in
   let lacks = Spec.row_lacks spec.core in
   let alone (request : Spec.request) (entry : entry) =
     match serves lacks no_substitution ~positive:true entry.ty request.ty with
     | _ -> true
     | exception Mismatch -> false in
-  match List.filter (fun request -> not (List.exists (alone request) entries)) spec.recipe_requests with
+  match List.filter (fun request -> not (List.exists (alone request) (choose request))) spec.recipe_requests with
   | _ :: _ as missing -> Missing missing
   | [] ->
       let obstacles = ref [] in
@@ -265,7 +296,11 @@ let plan catalogue (spec : Spec.checked) =
       let note obstacle =
         if not (List.exists (fun known -> key known = key obstacle) !obstacles) then
           obstacles := obstacle :: !obstacles in
-      (match search ~note spec ~choose:(fun _ -> entries) with
+      let plans = search ~note spec ~choose |> List.filter (fun plan ->
+        List.for_all (fun (fixed : draw) -> List.exists (fun (draw : draw) ->
+          draw.binding.id = fixed.binding.id && draw.recipe = fixed.recipe)
+          plan.instantiation.draws) fixed) in
+      (match plans with
        | [] -> Incompatible (List.rev !obstacles)
        | plans -> Plans plans)
 

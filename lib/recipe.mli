@@ -1,5 +1,5 @@
-(** Catalogue storage, matching, depth-limited admission and conservative
-    grounding. Source execution stays gated pending complete law coverage. *)
+(** Catalogue storage, matching, depth-limited admission, law applicability
+    and conservative grounding. Complete execution lives in Run.Catalogue. *)
 
 module Type : sig
   (** A concrete expanded type, canonicalized for exact structural identity.
@@ -127,8 +127,21 @@ type plans =
     request's, a negative one the reverse), as does [Never]. Variables and
     rows bind exactly to the entry's subterms and leftover fields, which must
     avoid the row's lacks set, and every occurrence must agree. A spec
-    without draws has exactly one plan. *)
-val plan : t -> Spec.checked -> plans
+    without draws has exactly one plan. [fixed] restricts named requests
+    to the supplied entry IDs, while preserving source-order matching.
+    Duplicate, foreign or absent fixed draws are caller errors. *)
+val plan : ?fixed:draw list -> t -> Spec.checked -> plans
+
+(** Entries individually compatible with a request, in catalogue order.
+    Includes entries whose Never positions leave variables undetermined;
+    another request may determine them in a complete instantiation. *)
+val candidates : t -> Spec.checked -> Spec.request -> entry list
+
+(** Structurally compatible tuples of all marked subjects, in source/ID
+    order, independently of auxiliary requests or generation. Variables
+    skipped by Never may remain undetermined here. Use [plan ~fixed:tuple]
+    to find complete instantiations and report unavailable auxiliaries. *)
+val subject_combinations : t -> Spec.checked -> draw list list
 
 (** A checked binding type under an instantiation, for [pass_case]. Label
     variables denote their lower bound at positive positions and their
@@ -203,6 +216,6 @@ module Grounding : sig
       it never treats bounded runtime exploration as an impossibility proof.
       Eligibility and success are decided at runtime. Dynamic draws can add
       runtime requirements. Reports facts without deciding law exemptions
-      or emitting diagnostics; those are run-outcome policy. *)
+      or emitting diagnostics; Run.Catalogue applies the outcome policy. *)
   val analyze : Spec.checked list -> result
 end

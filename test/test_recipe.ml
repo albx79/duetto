@@ -518,6 +518,21 @@ let () = Alcotest.run "recipes" [
       equal "only the determining entry" [["f", 1]] (all_draws snapshot spec);
       equal "undetermined" "incompatible; undetermined f"
         (outcome (Recipe.plan (catalogue [fn [empty] Scheme.Never]) spec)));
+    test "subject tuples retain variables that auxiliary draws can determine" (fun () ->
+      let snapshot = catalogue [fn [record []] Scheme.Never; fn [Scheme.Num] Scheme.Num] in
+      let spec = checked {|F(A): () -> [A], spec `F` anchored {
+        f = every(F(?A)), g = some((A) -> A), x = some(A), ensure g(x) == x
+      }|} in
+      let tuples = Recipe.subject_combinations snapshot spec in
+      equal "one subject tuple, before anchoring" 1 (List.length tuples);
+      (match Recipe.plan ~fixed:(List.hd tuples) snapshot spec with
+       | Recipe.Plans [plan] -> equal "auxiliary anchors A" ["x", Scheme.Num] (generated plan)
+       | _ -> Alcotest.fail "expected a complete anchored plan");
+      let spec = checked "F(A): () -> [A], spec `F` undetermined { f = every(F(?A)), x = some(A) }" in
+      let tuples = Recipe.subject_combinations snapshot spec in
+      equal "undetermined subject remains an obligation" 1 (List.length tuples);
+      equal "missing anchoring is reported" "incompatible; undetermined f"
+        (outcome (Recipe.plan ~fixed:(List.hd tuples) snapshot spec)));
     test "binding types follow polarity and the instantiation" (fun () ->
       let spec = checked ordering_spec in
       let p = List.hd (plans (catalogue ordering_types) spec) in

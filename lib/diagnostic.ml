@@ -247,6 +247,12 @@ type error =
       feature: string;
       position: position;
     }
+  | Ungrounded_recipe of {
+      spec_title: string;
+      ty: string;
+      position: position;
+      producers: spec_use list;
+    }
   | Not_supported of {
       feature: string;
       position: position;
@@ -324,6 +330,7 @@ type error =
 exception Error of error
 
 type warning =
+  | Vacuous_law of { title: string; position: position }
   | Repeated_union_member of {
       member: string;
       position: position;
@@ -643,6 +650,13 @@ let string_of_error = function
       Printf.sprintf "%s, at %s, is not supported by the spec runner yet"
         feature (string_of_position position)
 
+  | Ungrounded_recipe { spec_title; ty; position; producers } ->
+      Printf.sprintf "Spec '%s' at %s has no grounded recipe for %s%s"
+        spec_title (string_of_position position) ty
+        (match producers with
+         | [] -> ": no potential producer"
+         | producers -> "; ungrounded producers: " ^ and_list (List.map string_of_use producers))
+
   | Not_supported { feature; position } ->
       Printf.sprintf "%s, at %s, is not supported by the type checker yet"
         feature (string_of_position position)
@@ -719,6 +733,9 @@ let string_of_error = function
   | Runtime_stack_overflow { position = None } -> "Evaluation ran out of stack"
 
 let string_of_warning = function
+  | Vacuous_law { title; position } ->
+      Printf.sprintf "Law '%s' at %s has no admitted subjects; this law checked nothing"
+        title (string_of_position position)
   | Repeated_union_member { member; position } ->
       Printf.sprintf "The union at %s contains %s more than once"
         (string_of_position position) member
