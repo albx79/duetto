@@ -20,7 +20,7 @@ let titles (round : Run.Rounds.round) =
   List.map (fun (e : Run.Rounds.execution) -> e.checked.core.title) round.executions
 let passed (e : Run.Rounds.execution) = match e.result.outcome with
   | Run.Passed -> ()
-  | Run.Failed _ -> Alcotest.fail (Run.Report.to_string { seed = 0L; specs = [e.result] })
+  | Run.Failed _ -> Alcotest.failf "spec %s failed" e.checked.core.title
 let id (entry : Recipe.entry) = (entry.id :> int)
 let num n = Eval.Num (Num.of_ints n 1)
 let fn = Scheme.Function ([Scheme.Num], Scheme.Num)
@@ -290,10 +290,11 @@ spec generate { f = make(1), ensure f(0) == 1, n = some(Never) }|}) in
       let core, checked = check {|spec first { n = some(Num), ensure n == 0 },
 spec second { n = some(Num), s = some(String), ensure n == 1 }|} in
       List.iter (fun seed ->
-        let old = Run.file ~seed core in
+        let complete = Run.file ~seed core checked in
         let result = Run.Rounds.file ~seed ~max_depth:0 core checked in
-        let newer = { Run.seed; specs = List.map (fun (e : Run.Rounds.execution) -> e.result) (executions result) } in
-        equal "same report" (Run.Report.to_string old) (Run.Report.to_string newer)) [0L; 42L; -1L]);
+        let batches = List.concat_map (fun (s : Run.spec_result) ->
+          List.map (fun (e : Run.Rounds.execution) -> e.result) s.executions) complete.specs in
+        equal "same batches" batches (List.map (fun (e : Run.Rounds.execution) -> e.result) (executions result))) [0L; 42L; -1L]);
     test "opaque inputs and open rows retain their existing case-local generation" (fun () ->
       let result = run {|id: x -> x,
 spec seed { f = id, ensure f(0) == 0 },

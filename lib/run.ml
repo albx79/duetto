@@ -5,6 +5,7 @@ let invariant fmt =
   Printf.ksprintf (fun message -> invalid_arg ("Run: " ^ message)) fmt
 
 let default_seed = 0L
+let default_max_depth = 3
 
 module Random = struct
   type t = { mutable state : int64 }
@@ -143,14 +144,10 @@ let prepare_generated ~index (core : Core.spec) some_values =
 
 let prepare_spec ~index (core : Core.spec) =
   if index < 0 then invalid_arg "Run.prepare_spec: negative spec index";
-  (* Keep the public source gate until complete law obligations/outcomes. *)
-  let unsupported feature (loc : Core.location) =
-    raise (Diagnostic.Error (Diagnostic.Unsupported_spec_execution {
-      feature; position = loc.start_pos })) in
   List.iter (function
-    | Core.Every_value (_, _, _, loc) -> unsupported "Law subjects ('every')" loc
-    | Core.Some_value (_, ty, loc) when Scheme.contains_function ty ->
-        unsupported "Recipe draws ('some' of a function-carrying type)" loc
+    | Core.Every_value _ -> invalid_arg "Run.prepare_spec: law subjects require a plan"
+    | Core.Some_value (_, ty, _) when Scheme.contains_function ty ->
+        invalid_arg "Run.prepare_spec: recipe requests require a plan"
     | _ -> ()) core.entries;
   let some_values = List.filter_map (function
     | Core.Some_value (var, ty, loc) -> Some { var; ty; loc }
@@ -314,23 +311,16 @@ type failure = {
   problem : problem;
 }
 
-type outcome = Passed | Failed of failure
+type batch_outcome = Passed | Failed of failure
 
-type spec_result = {
+type batch_result = {
   spec : Core.spec;
   case_count : int;
   attempted_cases : int;
   completed_cases : int;
-  outcome : outcome;
+  outcome : batch_outcome;
 }
 
-type result = {
-  seed : int64;
-  specs : spec_result list;
-}
-
-(* Compile scope operations once per spec. Entry order stays intact, while
-   the complete local/lambda lists allow hoisting before the first entry. *)
 type execution_entry =
   | Binding of Core.binding
   | Generate of some_value
@@ -404,51 +394,19 @@ let run_case ?(instantiation = Recipe.no_inputs) program outer ~namespaces ~seed
     entries executable.entries
   with Diagnostic.Error error -> fail (Runtime_error error)
 
-let run_spec program outer ~namespaces ~seed executable =
-  let prepared = executable.prepared in
-  let result attempted_cases completed_cases outcome =
-    { spec = prepared.core; case_count = prepared.case_count; attempted_cases; completed_cases; outcome }
-  in
-  let rec cases case_number =
-    match run_case program outer ~namespaces ~seed ~case_number executable with
-    | Ok _ ->
-        if case_number = prepared.case_count then result case_number case_number Passed
-        else cases (case_number + 1)
-    | Error failure -> result case_number (case_number - 1) (Failed failure)
-  in
-  cases 1
-
-let file ?(seed = default_seed) (core : Core.file) =
-  let executables = List.mapi (fun index spec ->
-    prepare_execution (prepare_spec ~index spec)) core.specs in
-  let program = Eval.prepare core in
-  (* This boundary is outside case error handling: a failure here prevents
-     every spec from running and retains the evaluator's file-level error. *)
-  let instance = Eval.file program in
-  let namespaces = Generator.create_namespaces () in
-  let specs =
-    List.map (run_spec program instance.env ~namespaces ~seed) executables
-  in
-  { seed; specs }
-
-type source_result = {
-  run : result;
-  warnings : Diagnostic.warning list;
-}
-
-let source ?seed ?(on_warnings = fun _ -> ()) lexbuf =
-  let core, lowering_warnings = Lower.file (Parse.parse lexbuf) in
-  let checked = Check.file core in
-  let warnings = lowering_warnings @ checked.warnings in
-  on_warnings warnings;
-  let run = file ?seed core in
-  { run; warnings }
-
 module Rounds = struct
+  (** First observed exclusion per binding and reason in an instantiation. *)
+  type exclusion = {
+    binding : Core.var;
+    ty : Scheme.ty;
+    reason : Recipe.exclusion;
+    case_number : int;
+  }
   type execution = {
     checked : Spec.checked;
     plan : Recipe.plan;
-    result : spec_result;
+    result : batch_result;
+    excluded : exclusion list;
   }
   type round = {
     number : int;
@@ -482,8 +440,9 @@ module Rounds = struct
     let executable = prepare_execution ~draws prepared in
     let batch = Recipe.begin_batch ~snapshot ~spec:checked
         ~instantiation:plan.instantiation ~case_count:plan.case_count in
+    let excluded = ref [] in
     let result attempted_cases completed_cases outcome =
-      { checked; plan; result = { spec = checked.core; case_count = plan.case_count;
+      { checked; plan; excluded = List.rev !excluded; result = { spec = checked.core; case_count = plan.case_count;
                                  attempted_cases; completed_cases; outcome } } in
     let rec cases case_number batch =
       let outcome = run_case ~instantiation:plan.instantiation program outer
@@ -497,7 +456,14 @@ module Rounds = struct
               checked.bindings in
             let generated = List.map (fun (input : input) ->
               { Recipe.binding = input.var; ty = input.ty; value = input.value }) inputs in
-            (try Ok (fst (Recipe.pass_case batch ~inputs:generated ~values))
+            (try
+               let batch, exclusions = Recipe.pass_case batch ~inputs:generated ~values in
+               List.iter (fun (binding, reason) ->
+                 let _, ty, _ = List.find (fun (v, _, _) -> v = binding) values in
+                 if Scheme.contains_function ty && not (List.exists (fun e ->
+                     e.binding = binding && e.reason = reason) !excluded) then
+                   excluded := { binding; ty; reason; case_number } :: !excluded) exclusions;
+               Ok batch
              with Diagnostic.Error error ->
                Error { case_number; inputs; problem = Runtime_error error }) in
       match outcome with
@@ -558,162 +524,163 @@ module Rounds = struct
     fst (run ~seed ~max_depth ~grounding core checked)
 end
 
-module Catalogue = struct
-  type outcome = Pass | Fail | Inconclusive
-  type subject = { request : Spec.request; recipes : Recipe.id list }
-  type obligation = {
-    subjects : Recipe.draw list;
-    plans : Recipe.plans;
-    executions : Rounds.execution list;
-  }
-  type coverage = {
-    subjects : subject list;
-    obligations : obligation list;
-    unmatched : Recipe.draw list;
-    vacuous : bool;
-  }
-  type assumption = { recipe : Recipe.id; law : int }
-  type spec_result = {
-    checked : Spec.checked;
-    executions : Rounds.execution list;
-    plans : Recipe.plans;
-    missing : Recipe.plan list;
-    coverage : coverage option;
-    assumptions : assumption list;
-    outcome : outcome;
-  }
-  type result = {
-    admission : Rounds.result;
-    final_executions : Rounds.execution list;
-    specs : spec_result list;
-    warnings : Diagnostic.warning list;
-    outcome : outcome;
-  }
+type outcome = Pass | Fail | Inconclusive
+type subject = { request : Spec.request; recipes : Recipe.id list }
+type obligation = {
+  subjects : Recipe.draw list;
+  plans : Recipe.plans;
+  executions : Rounds.execution list;
+}
+type coverage = {
+  subjects : subject list;
+  obligations : obligation list;
+  unmatched : Recipe.draw list;
+  vacuous : bool;
+}
+type assumption = { recipe : Recipe.id; law : int }
+type spec_result = {
+  checked : Spec.checked;
+  executions : Rounds.execution list;
+  plans : Recipe.plans;
+  missing : Recipe.plan list;
+  coverage : coverage option;
+  assumptions : assumption list;
+  outcome : outcome;
+}
+type result = {
+  admission : Rounds.result;
+  final_executions : Rounds.execution list;
+  specs : spec_result list;
+  warnings : Diagnostic.warning list;
+  outcome : outcome;
+}
 
-  let same_execution (plan : Recipe.plan) (execution : Rounds.execution) =
-    Recipe.compare_instantiation plan.instantiation execution.plan.instantiation = 0
+let same_execution (plan : Recipe.plan) (execution : Rounds.execution) =
+  Recipe.compare_instantiation plan.instantiation execution.plan.instantiation = 0
 
-  let complete (obligation : obligation) = match obligation.plans with
-    | Recipe.Plans plans -> List.for_all (fun plan ->
-        List.exists (same_execution plan) obligation.executions) plans
-    | Recipe.Missing _ | Recipe.Incompatible _ -> false
+let complete (obligation : obligation) = match obligation.plans with
+  | Recipe.Plans plans -> List.for_all (fun plan ->
+      List.exists (same_execution plan) obligation.executions) plans
+  | Recipe.Missing _ | Recipe.Incompatible _ -> false
 
-  let coverage catalogue (spec : Spec.checked) executions =
-    let subjects = List.map (fun request ->
-      { request; recipes = List.map (fun (entry : Recipe.entry) -> entry.id)
-          (Recipe.candidates catalogue spec request) }) spec.subjects in
-    let combinations = Recipe.subject_combinations catalogue spec in
-    let obligations = List.map (fun subjects ->
-      let plans = Recipe.plan ~fixed:subjects catalogue spec in
-      let executions = match plans with
-        | Recipe.Plans plans -> List.filter (fun execution ->
-            List.exists (fun plan -> same_execution plan execution) plans) executions
-        | Recipe.Missing _ | Recipe.Incompatible _ -> [] in
-      { subjects; plans; executions }) combinations in
-    let unmatched = List.concat_map (fun subject ->
-      List.filter_map (fun recipe ->
-        let draw = { Recipe.binding = subject.request.binding; recipe } in
-        if List.exists (fun draws -> List.mem draw draws) combinations then None else Some draw)
-        subject.recipes) subjects in
-    { subjects; obligations; unmatched;
-      vacuous = List.for_all (fun subject -> subject.recipes = []) subjects }
+let coverage catalogue (spec : Spec.checked) executions =
+  let subjects = List.map (fun request ->
+    { request; recipes = List.map (fun (entry : Recipe.entry) -> entry.id)
+        (Recipe.candidates catalogue spec request) }) spec.subjects in
+  let combinations = Recipe.subject_combinations catalogue spec in
+  let obligations = List.map (fun subjects ->
+    let plans = Recipe.plan ~fixed:subjects catalogue spec in
+    let executions = match plans with
+      | Recipe.Plans plans -> List.filter (fun execution ->
+          List.exists (fun plan -> same_execution plan execution) plans) executions
+      | Recipe.Missing _ | Recipe.Incompatible _ -> [] in
+    { subjects; plans; executions }) combinations in
+  let unmatched = List.concat_map (fun subject ->
+    List.filter_map (fun recipe ->
+      let draw = { Recipe.binding = subject.request.binding; recipe } in
+      if List.exists (fun draws -> List.mem draw draws) combinations then None else Some draw)
+      subject.recipes) subjects in
+  { subjects; obligations; unmatched;
+    vacuous = List.for_all (fun subject -> subject.recipes = []) subjects }
 
-  let unchecked (coverage : coverage) =
-    coverage.unmatched @ List.concat_map (fun obligation ->
-      if complete obligation then [] else obligation.subjects) coverage.obligations
+let unchecked (coverage : coverage) =
+  coverage.unmatched @ List.concat_map (fun obligation ->
+    if complete obligation then [] else obligation.subjects) coverage.obligations
 
-  let assess checked (admission : Rounds.result) final_executions =
-    let executions = List.concat_map (fun (round : Rounds.round) -> round.executions)
-        admission.rounds @ final_executions in
-    let specs = List.map (fun (spec : Spec.checked) ->
-      let executions = List.filter (fun (e : Rounds.execution) -> e.checked.index = spec.index) executions in
-      let plans = Recipe.plan admission.catalogue spec in
-      let missing = match plans with
-        | Recipe.Plans plans -> List.filter (fun plan ->
-            not (List.exists (same_execution plan) executions)) plans
-        | Recipe.Missing _ | Recipe.Incompatible _ -> [] in
-      let coverage = if spec.subjects = [] then None
-        else Some (coverage admission.catalogue spec executions) in
-      let failed = List.exists (fun (e : Rounds.execution) ->
-        match e.result.outcome with Failed _ -> true | Passed -> false) executions in
-      let sufficient = match coverage with
-        | None -> executions <> [] && missing = []
-        | Some c -> c.vacuous || (c.unmatched = [] && List.for_all complete c.obligations) in
-      { checked = spec; executions; plans; missing; coverage; assumptions = [];
-        outcome = if failed then Fail else if sufficient then Pass else Inconclusive }) checked in
-    let unchecked = List.concat_map (fun spec -> match spec.coverage with
-      | None -> []
-      | Some coverage -> List.map (fun (draw : Recipe.draw) ->
-          { recipe = draw.recipe; law = spec.checked.index }) (unchecked coverage)) specs
-      |> List.sort_uniq compare in
-    let specs = List.map (fun spec ->
-      let assumptions = List.filter (fun assumption ->
-        List.exists (fun (execution : Rounds.execution) ->
-          List.exists (fun (draw : Recipe.draw) -> draw.recipe = assumption.recipe)
-            execution.plan.instantiation.draws) spec.executions) unchecked in
-      { spec with assumptions }) specs in
-    let warnings = List.filter_map (fun spec -> match spec.coverage with
-      | Some { vacuous = true; _ } -> Some (Diagnostic.Vacuous_law {
-          title = spec.checked.core.title; position = spec.checked.core.loc.start_pos })
-      | _ -> None) specs in
-    let outcome = if List.exists (fun (spec : spec_result) -> spec.outcome = Fail) specs then Fail
-      else if List.exists (fun (spec : spec_result) -> spec.outcome = Inconclusive) specs then Inconclusive else Pass in
-    { admission; final_executions; specs; warnings; outcome }
+let assess checked (admission : Rounds.result) final_executions =
+  let executions = List.concat_map (fun (round : Rounds.round) -> round.executions)
+      admission.rounds @ final_executions in
+  let specs = List.map (fun (spec : Spec.checked) ->
+    let executions = List.filter (fun (e : Rounds.execution) -> e.checked.index = spec.index) executions in
+    let plans = Recipe.plan admission.catalogue spec in
+    let missing = match plans with
+      | Recipe.Plans plans -> List.filter (fun plan ->
+          not (List.exists (same_execution plan) executions)) plans
+      | Recipe.Missing _ | Recipe.Incompatible _ -> [] in
+    let coverage = if spec.subjects = [] then None
+      else Some (coverage admission.catalogue spec executions) in
+    let failed = List.exists (fun (e : Rounds.execution) ->
+      match e.result.outcome with Failed _ -> true | Passed -> false) executions in
+    let sufficient = match coverage with
+      | None -> executions <> [] && missing = []
+      | Some c -> c.vacuous || (c.unmatched = [] && List.for_all complete c.obligations) in
+    { checked = spec; executions; plans; missing; coverage; assumptions = [];
+      outcome = if failed then Fail else if sufficient then Pass else Inconclusive }) checked in
+  let unchecked = List.concat_map (fun spec -> match spec.coverage with
+    | None -> []
+    | Some coverage -> List.map (fun (draw : Recipe.draw) ->
+        { recipe = draw.recipe; law = spec.checked.index }) (unchecked coverage)) specs
+    |> List.sort_uniq compare in
+  let specs = List.map (fun spec ->
+    let assumptions = List.filter (fun assumption ->
+      List.exists (fun (execution : Rounds.execution) ->
+        List.exists (fun (draw : Recipe.draw) -> draw.recipe = assumption.recipe)
+          execution.plan.instantiation.draws) spec.executions) unchecked in
+    { spec with assumptions }) specs in
+  let warnings = List.filter_map (fun spec -> match spec.coverage with
+    | Some { vacuous = true; _ } -> Some (Diagnostic.Vacuous_law {
+        title = spec.checked.core.title; position = spec.checked.core.loc.start_pos })
+    | _ -> None) specs in
+  let outcome = if List.exists (fun (spec : spec_result) -> spec.outcome = Fail) specs then Fail
+    else if List.exists (fun (spec : spec_result) -> spec.outcome = Inconclusive) specs then Inconclusive else Pass in
+  { admission; final_executions; specs; warnings; outcome }
 
-  let check_grounding (grounding : Recipe.Grounding.result) =
-    (* Law gaps are obligations, not preparation errors. This includes a
-       law with one missing interface or a missing auxiliary recipe: its
-       actual subject sets decide vacuity/inconclusive after admission.
-       Ordinary specs still reject proven impossible producer graphs. *)
-    match List.find_opt (fun (gap : Recipe.Grounding.gap) -> gap.spec.subjects = []) grounding.blocked with
-    | None -> ()
-    | Some gap ->
-        let spec = gap.spec in
-        let ty = Scheme.to_strings
-            ~type_name:(fun id -> List.assoc_opt id spec.core.type_var_names)
-            ~row_name:(fun id -> List.assoc_opt id spec.core.row_var_names)
-            [Scheme.of_ty gap.need.request.ty] |> List.hd in
-        let producers = List.map (fun (output : Recipe.Grounding.output) ->
-          { Diagnostic.spec = output.spec.core.title; at = output.binding.loc.start_pos }) gap.need.producers in
-        raise (Diagnostic.Error (Diagnostic.Ungrounded_recipe {
-          spec_title = spec.core.title; ty; position = gap.need.request.loc.start_pos; producers }))
+let check_grounding (grounding : Recipe.Grounding.result) =
+  (* Law gaps are obligations, not preparation errors. This includes a
+     law with one missing interface or a missing auxiliary recipe: its
+     actual subject sets decide vacuity/inconclusive after admission.
+     Ordinary specs still reject proven impossible producer graphs. *)
+  match List.find_opt (fun (gap : Recipe.Grounding.gap) -> gap.spec.subjects = []) grounding.blocked with
+  | None -> ()
+  | Some gap ->
+      let spec = gap.spec in
+      let ty = Scheme.to_strings
+          ~type_name:(fun id -> List.assoc_opt id spec.core.type_var_names)
+          ~row_name:(fun id -> List.assoc_opt id spec.core.row_var_names)
+          [Scheme.of_ty gap.need.request.ty] |> List.hd in
+      let producers = List.map (fun (output : Recipe.Grounding.output) ->
+        { Diagnostic.spec = output.spec.core.title; at = output.binding.loc.start_pos }) gap.need.producers in
+      raise (Diagnostic.Error (Diagnostic.Ungrounded_recipe {
+        spec_title = spec.core.title; ty; position = gap.need.request.loc.start_pos; producers }))
 
-  let final_pass ~seed ~catalogue ~previous ~namespaces program outer checked =
-    let completed = List.fold_left (fun completed (e : Rounds.execution) ->
-      Rounds.Completed.add (e.checked.index, e.plan.instantiation) completed)
-      Rounds.Completed.empty previous in
-    let completed = ref completed in
-    List.concat_map (fun (spec : Spec.checked) ->
-      if spec.subjects = [] then [] else
-      match Recipe.plan catalogue spec with
-      | Recipe.Missing _ | Recipe.Incompatible _ -> []
-      | Recipe.Plans plans -> List.filter_map (fun (plan : Recipe.plan) ->
-          let key = spec.index, plan.instantiation in
-          if Rounds.Completed.mem key !completed then None else begin
-            let execution, _ = Rounds.execute ~admit:false program outer
-                ~namespaces ~seed ~snapshot:catalogue spec plan in
-            completed := Rounds.Completed.add key !completed;
-            Some execution
-          end) plans) checked
+let final_pass ~seed ~catalogue ~previous ~namespaces program outer checked =
+  let completed = List.fold_left (fun completed (e : Rounds.execution) ->
+    Rounds.Completed.add (e.checked.index, e.plan.instantiation) completed)
+    Rounds.Completed.empty previous in
+  let completed = ref completed in
+  List.concat_map (fun (spec : Spec.checked) ->
+    if spec.subjects = [] then [] else
+    match Recipe.plan catalogue spec with
+    | Recipe.Missing _ | Recipe.Incompatible _ -> []
+    | Recipe.Plans plans -> List.filter_map (fun (plan : Recipe.plan) ->
+        let key = spec.index, plan.instantiation in
+        if Rounds.Completed.mem key !completed then None else begin
+          let execution, _ = Rounds.execute ~admit:false program outer
+              ~namespaces ~seed ~snapshot:catalogue spec plan in
+          completed := Rounds.Completed.add key !completed;
+          Some execution
+        end) plans) checked
 
-  let file ?(seed = default_seed) ~max_depth core checked =
-    Rounds.validate ~max_depth core checked;
-    let grounding = Recipe.Grounding.analyze checked in
-    check_grounding grounding;
-    let admission, (program, instance, namespaces) = Rounds.run ~seed ~max_depth ~grounding core checked in
-    let previous = List.concat_map (fun (r : Rounds.round) -> r.executions) admission.rounds in
-    let final_executions = final_pass ~seed ~catalogue:admission.catalogue ~previous
-        ~namespaces program instance.env checked in
-    assess checked admission final_executions
+let file ?(seed = default_seed) ?(max_depth = default_max_depth) core checked =
+  Rounds.validate ~max_depth core checked;
+  let grounding = Recipe.Grounding.analyze checked in
+  check_grounding grounding;
+  let admission, (program, instance, namespaces) = Rounds.run ~seed ~max_depth ~grounding core checked in
+  let previous = List.concat_map (fun (r : Rounds.round) -> r.executions) admission.rounds in
+  let final_executions = final_pass ~seed ~catalogue:admission.catalogue ~previous
+      ~namespaces program instance.env checked in
+  assess checked admission final_executions
 
-  type source_result = { run : result; warnings : Diagnostic.warning list }
+type source_result = { run : result; warnings : Diagnostic.warning list }
 
-  let source ?seed ~max_depth lexbuf =
-    let core, lowering_warnings = Lower.file (Parse.parse lexbuf) in
-    let checked = Check.file core in
-    let run = file ?seed ~max_depth core checked.specs in
-    { run; warnings = lowering_warnings @ checked.warnings @ run.warnings }
-end
+let source ?seed ?max_depth ?(on_warnings = fun _ -> ()) lexbuf =
+  let core, lowering_warnings = Lower.file (Parse.parse lexbuf) in
+  let checked = Check.file core in
+  let warnings = lowering_warnings @ checked.warnings in
+  on_warnings warnings;
+  let run = file ?seed ?max_depth core checked.specs in
+  if run.warnings <> [] then on_warnings run.warnings;
+  { run; warnings = warnings @ run.warnings }
 
 module Report = struct
   (* Names belong to a single case, never to raw namespace numbers or to
@@ -831,7 +798,7 @@ module Report = struct
       | Eval.Opaque token ->
           let name = token_name names token.namespace in
           add (Printf.sprintf "<?%s:%Ld>" name (Int64.succ (Int64.of_int token.member)))
-      | Eval.Closure _ | Eval.Builtin _ -> invariant "function value reached the report"
+      | Eval.Closure _ | Eval.Builtin _ -> add "<function>"
     in
     value root;
     Buffer.contents buffer
@@ -844,48 +811,227 @@ module Report = struct
 
   let type_text (spec : Core.spec) ty =
     Scheme.print ty
-      ~type_var:(fun id -> List.assoc id spec.type_var_names)
+      ~type_var:(fun id -> Option.value ~default:("T" ^ string_of_int id) (List.assoc_opt id spec.type_var_names))
       ~row_var:(fun id -> Option.value ~default:"" (List.assoc_opt id spec.row_var_names))
 
+  let position (loc : Core.location) = Position.to_string loc.start_pos
+  let recipe_id id = Printf.sprintf "recipe #%d" (id : Recipe.id :> int)
+  let concrete ty = Scheme.to_string (Scheme.of_ty (Recipe.Type.to_scheme ty))
+  let status = function Pass -> "PASS" | Fail -> "FAIL" | Inconclusive -> "INCONCLUSIVE"
+  let failed (e : Rounds.execution) = match e.result.outcome with Failed _ -> true | Passed -> false
+
+  let inputs emit spec inputs =
+    let line fmt = Printf.ksprintf emit fmt in
+    let names = names () in
+    List.iter (fun (input : input) -> identify names spec input.ty input.value) inputs;
+    List.iter (fun (input : input) ->
+      line "%s = %s (some at %s)" input.var.name (render names input.value) (position input.loc)) inputs
+
+  let batch emit heading (result : batch_result) =
+    let line fmt = Printf.ksprintf emit fmt in
+    match result.outcome with
+    | Passed ->
+        let count = result.completed_cases in
+        line "PASS %s (%d %s)" heading count (if count = 1 then "case" else "cases")
+    | Failed failure ->
+        let status = match failure.problem with Ensure_failed _ -> "FAIL" | _ -> "ERROR" in
+        line "%s %s (case %d/%d; %d completed)" status heading
+          failure.case_number result.case_count result.completed_cases;
+        (match failure.problem with
+         | Ensure_failed loc -> line "  ensure at %s returned 'false" (position loc)
+         | Generation_error error ->
+             line "  generation error at %s: uninhabited type at %s" (position error.some_loc)
+               (String.concat "." (error.binding.name :: error.path));
+             line "  type: %s" (type_text result.spec error.ty)
+         | Runtime_error error ->
+             (match String.split_on_char '\n' (Diagnostic.string_of_error error) with
+              | first :: rest -> line "  runtime error: %s" first; List.iter (line "    %s") rest
+              | [] -> assert false));
+        if failure.inputs = [] then line "  inputs: none"
+        else begin
+          line "  inputs:";
+          inputs (line "    %s") result.spec failure.inputs
+        end
+
+  let assignment_text (spec : Core.spec) (i : Recipe.instantiation) =
+    let types = List.map (fun (id, ty) ->
+      Option.value ~default:("T" ^ string_of_int id) (List.assoc_opt id spec.type_var_names)
+      ^ " := " ^ concrete ty) i.types in
+    let rows = List.map (fun (id, fields) ->
+      let name = Option.value ~default:("row" ^ string_of_int id) (List.assoc_opt id spec.row_var_names) in
+      let ty = Scheme.Record (List.map (fun (n, t) -> n, Recipe.Type.to_scheme t) fields, Scheme.Closed) in
+      ".." ^ name ^ " := " ^ type_text spec ty) i.rows in
+    String.concat ", " (types @ rows)
+
+  let draws_text draws = String.concat ", " (List.map (fun (d : Recipe.draw) ->
+    d.binding.name ^ " = " ^ recipe_id d.recipe) draws)
+
+  let instantiation emit spec (i : Recipe.instantiation) =
+    let line fmt = Printf.ksprintf emit fmt in
+    if i.draws <> [] then line "draws: %s" (draws_text i.draws);
+    let assignments = assignment_text spec i in
+    if assignments <> "" then line "assignments: %s" assignments
+
+  let unavailable emit spec plans =
+    let line fmt = Printf.ksprintf emit fmt in
+    match plans with
+    | Recipe.Plans _ -> ()
+    | Recipe.Missing requests -> List.iter (fun (r : Spec.request) ->
+        line "no admitted recipe for %s: %s (at %s)" r.binding.name (type_text spec r.ty) (position r.loc)) requests
+    | Recipe.Incompatible obstacles ->
+        line "no compatible combination of recipe inputs";
+        List.iter (function
+          | Recipe.Unfilled { request; ty } ->
+              line "%s needs a recipe after substitution: %s" request.binding.name (type_text spec ty)
+          | Recipe.Emptied { request; ty } ->
+              line "%s is uninhabited after substitution: %s" request.binding.name (type_text spec ty)
+          | Recipe.Undetermined request ->
+              line "%s has type or row variables no draw determines: %s"
+                request.binding.name (type_text spec request.ty)) obstacles
+
+  let exclusion_text = function
+    | Recipe.Non_concrete_type -> "type is not concrete"
+    | Recipe.Function_free_type -> "type carries no function"
+    | Recipe.Spec_closure at -> "fixture reaches a spec function at " ^ Position.to_string at
+    | Recipe.Opaque_value -> "value reaches an opaque token"
+
+  let entry catalogue id = match Recipe.find catalogue id with
+    | Some entry -> entry
+    | None -> invariant "missing reported recipe"
+
+  let heading (spec : Core.spec) =
+    Printf.sprintf "spec %s at %s" (string_literal spec.title) (position spec.loc)
+
+  let report_spec emit ~recipes ~catalogue ~spec_by_index (s : spec_result) =
+    let line fmt = Printf.ksprintf emit fmt in
+    let indented prefix fmt = Printf.ksprintf (fun text -> emit (prefix ^ text)) fmt in
+    let entry = entry catalogue in
+    let spec = s.checked.core in
+    let vacuous = match s.coverage with Some c -> c.vacuous | None -> false in
+    (match s.executions with
+     | [e] when not recipes || (e.plan.instantiation.draws = [] && not vacuous) ->
+         batch (line "%s") (heading spec) e.result
+     | [] when vacuous -> line "VACUOUS %s (no subjects; checked nothing)" (heading spec)
+     | executions ->
+         if executions = [] then line "%s %s (not run)" (status s.outcome) (heading spec)
+         else begin
+           let count = List.length executions in
+           let cases = List.fold_left (fun n (e : Rounds.execution) -> n + e.result.completed_cases) 0 executions in
+           line "%s %s (%d instantiation%s; %d completed case%s)" (status s.outcome) (heading spec)
+             count (if count = 1 then "" else "s") cases (if cases = 1 then "" else "s");
+           List.iteri (fun index (e : Rounds.execution) ->
+             batch (indented "  " "%s") ("instantiation " ^ string_of_int (index + 1)) e.result;
+             instantiation (indented "    " "%s") spec e.plan.instantiation) executions
+         end);
+    if recipes then begin
+      if not vacuous then unavailable (indented "  " "%s") spec s.plans;
+      List.iter (fun (p : Recipe.plan) ->
+        line "  not run: %s" (draws_text p.instantiation.draws)) s.missing;
+      (match s.coverage with
+       | None -> ()
+       | Some c when c.vacuous -> ()
+       | Some c ->
+           List.iter (fun (subject : subject) ->
+             line "  subject %s: %s" subject.request.binding.name (type_text spec subject.request.ty);
+             if subject.recipes = [] then line "    no applicable recipes";
+             List.iter (fun id -> line "    %s: %s" (recipe_id id) (concrete (entry id).ty)) subject.recipes) c.subjects;
+           if c.unmatched <> [] then begin
+             line "  unmatched subjects: %s" (draws_text c.unmatched);
+             let variables = List.map (fun (s : subject) -> Spec.anchored_variables [s.request]) c.subjects in
+             let shared select names prefix = List.filter_map (fun (id, name) ->
+               if List.length (List.filter (fun v -> List.mem id (select v)) variables) > 1
+               then Some (prefix ^ name) else None) names in
+             let shared = shared fst spec.type_var_names "" @ shared snd spec.row_var_names ".." in
+             if shared <> [] then line "  shared type/row arguments must agree: %s" (String.concat ", " shared)
+           end;
+           List.iter (fun (o : obligation) -> if not (complete o) then begin
+             line "  unchecked obligation: %s" (draws_text o.subjects);
+             unavailable (indented "    " "%s") spec o.plans
+           end) c.obligations);
+      List.iter (fun (a : assumption) ->
+        let law = (spec_by_index a.law).checked.core in
+        line "  %s, assuming unchecked %s: law %s has incomplete coverage (at %s)"
+          (if s.outcome = Pass then "passed" else "used") (recipe_id a.recipe)
+          (string_literal law.title) (position law.loc)) s.assumptions;
+      List.iter (fun (e : Rounds.execution) ->
+        if failed e then line "  failed instantiation contributed no recipes";
+        List.iter (fun (x : Rounds.exclusion) ->
+          line "  not admitted: %s at %s (case %d): %s" x.binding.name (position x.binding.loc)
+            x.case_number (exclusion_text x.reason)) e.excluded) s.executions;
+      if List.exists failed s.executions && List.exists (fun e -> not (failed e)) s.executions then
+        line "  failed with some recipe combinations and passed with others; inspect the drawn recipes"
+      else if s.executions <> [] && List.for_all failed s.executions && s.checked.recipe_requests <> [] then
+        line "  failed with every tested recipe combination; inspect the spec and code under test"
+    end
+
+  (* Origins form a graph, including self-references after deduplication.
+     Print each entry once and use IDs for edges, never recurse through it. *)
+  let report_recipe emit ~spec_by_index ~ordered (recipe : Recipe.entry) =
+    let line fmt = Printf.ksprintf emit fmt in
+    let indented prefix fmt = Printf.ksprintf (fun text -> emit (prefix ^ text)) fmt in
+    line "%s: %s (depth %d)" (recipe_id recipe.id) (concrete recipe.ty) recipe.depth;
+    let rec origins = function
+      | [] -> ()
+      | (origin : Recipe.origin) :: rest ->
+          let same, rest = List.partition (fun (other : Recipe.origin) ->
+            origin.producer.index = other.producer.index && origin.binding.id = other.binding.id
+            && Recipe.compare_instantiation origin.instantiation other.instantiation = 0) rest in
+          line "  from spec %s at %s, binding %s at %s, case %d%s"
+            (string_literal origin.producer.title) (position origin.producer.loc)
+            origin.binding.name (position origin.binding.loc) origin.case_number
+            (if same = [] then "" else Printf.sprintf " (%d additional cases with this origin)" (List.length same));
+          let spec = (spec_by_index origin.producer.index).checked.core in
+          instantiation (indented "    " "%s") spec origin.instantiation;
+          let generated = List.map (fun (i : Recipe.input) ->
+            let request = List.find (fun (r : Spec.request) -> r.binding = i.binding)
+                (spec_by_index origin.producer.index).checked.requests in
+            { var = i.binding; loc = request.loc; ty = i.ty; value = i.value }) origin.generated_inputs in
+          if generated <> [] then begin
+            line "    construction inputs for case %d:" origin.case_number;
+            inputs (indented "      " "%s") spec generated
+          end;
+          origins rest in
+    origins recipe.origins;
+    let uses = List.concat_map (fun s -> List.mapi (fun index (e : Rounds.execution) ->
+      s, index + 1, e) s.executions) ordered |> List.filter (fun (_, _, (e : Rounds.execution)) ->
+        List.exists (fun (d : Recipe.draw) -> d.recipe = recipe.id) e.plan.instantiation.draws) in
+    let laws, consumers = List.partition (fun (s, _, e) ->
+      List.exists (fun (d : Recipe.draw) -> d.recipe = recipe.id &&
+        List.exists (fun (r : Spec.request) -> r.binding = d.binding) s.checked.subjects)
+        e.Rounds.plan.instantiation.draws && failed e) uses in
+    List.iter (fun (s, index, _) ->
+      line "  failed law: %s, instantiation %d (likely cause for failures using this value)"
+        (heading s.checked.core) index) laws;
+    List.iter (fun (s, index, e) -> line "  used by %s, instantiation %d: %s%s" (heading s.checked.core) index
+      (if failed e then "FAIL" else "PASS")
+      (if laws <> [] && failed e then " (shares this value with the failed law)" else "")) consumers
+
   let to_string (result : result) =
-    let buffer = Buffer.create 256 in
-    let line fmt = Printf.ksprintf (fun text -> Buffer.add_string buffer text; Buffer.add_char buffer '\n') fmt in
-    let position (loc : Core.location) = Position.to_string loc.start_pos in
-    line "Seed: %Ld" result.seed;
+    let buffer = Buffer.create 512 in
+    let emit text = Buffer.add_string buffer text; Buffer.add_char buffer '\n' in
+    let line fmt = Printf.ksprintf emit fmt in
+    let catalogue = result.admission.catalogue in
+    let spec_by_index index = List.find (fun s -> s.checked.index = index) result.specs in
+    let recipes = List.exists (fun s -> s.checked.recipe_requests <> [] || s.checked.subjects <> []) result.specs in
+    line "Seed: %Ld" result.admission.seed;
     if result.specs = [] then line "0 specs";
-    List.iter (fun (spec_result : spec_result) ->
-      let spec = spec_result.spec in
-      let title = string_literal spec.title in
-      match spec_result.outcome with
-      | Passed ->
-          let count = spec_result.completed_cases in
-          line "PASS spec %s at %s (%d %s)" title (position spec.loc) count
-            (if count = 1 then "case" else "cases")
-      | Failed failure ->
-          let status = match failure.problem with Ensure_failed _ -> "FAIL" | _ -> "ERROR" in
-          line "%s spec %s at %s (case %d/%d; %d completed)" status title (position spec.loc)
-            failure.case_number spec_result.case_count spec_result.completed_cases;
-          (match failure.problem with
-           | Ensure_failed loc -> line "  ensure at %s returned 'false" (position loc)
-           | Generation_error error ->
-               let path = String.concat "." (error.binding.name :: error.path) in
-               line "  generation error at %s: uninhabited type at %s" (position error.some_loc) path;
-               line "  type: %s" (type_text spec error.ty)
-           | Runtime_error error ->
-               (match String.split_on_char '\n' (Diagnostic.string_of_error error) with
-                | first :: rest ->
-                    line "  runtime error: %s" first;
-                    List.iter (line "    %s") rest
-                | [] -> assert false));
-          if failure.inputs = [] then line "  inputs: none"
-          else begin
-            let names = names () in
-            List.iter (fun (input : input) -> identify names spec input.ty input.value) failure.inputs;
-            line "  inputs:";
-            List.iter (fun (input : input) ->
-              line "    %s = %s (some at %s)" input.var.name (render names input.value) (position input.loc))
-              failure.inputs
-          end)
-      result.specs;
+    if recipes then begin
+      line "Max recipe depth: %d" result.admission.max_depth;
+      line "Replay with the same source: --seed %Ld --max-depth %d" result.admission.seed result.admission.max_depth
+    end;
+    let ordered = if not recipes then result.specs else
+      List.stable_sort (fun a b ->
+        Bool.compare (a.checked.subjects = [] || a.outcome <> Fail)
+          (b.checked.subjects = [] || b.outcome <> Fail)) result.specs in
+    List.iter (report_spec emit ~recipes ~catalogue ~spec_by_index) ordered;
+    if recipes then begin
+      List.iter (report_recipe emit ~spec_by_index ~ordered) (Recipe.entries catalogue);
+      List.iter (fun batch -> List.iter (fun (ty, (origin : Recipe.origin)) ->
+        line "Depth limit: %s from spec %s, binding %s, case %d needs depth %d (limit %d)"
+          (concrete ty) (string_literal origin.producer.title) origin.binding.name origin.case_number
+          (Recipe.origin_depth catalogue origin) result.admission.max_depth)
+        (Recipe.constructions batch)) result.admission.deferred;
+      line "Outcome: %s" (status result.outcome)
+    end;
     Buffer.contents buffer
 end

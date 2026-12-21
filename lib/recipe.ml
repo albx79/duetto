@@ -344,6 +344,7 @@ type batch = {
   staged : candidate list option;
 }
 type successful_batch = candidate list
+let constructions batch = List.map (fun (c : candidate) -> c.ty, c.origin) batch
 type unfinished = Failed | Incomplete of { completed : int; required : int }
 
 let unique_sorted name key items =

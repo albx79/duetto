@@ -1,6 +1,7 @@
 (** Preparation, generation, execution and reporting of specs. *)
 
 val default_seed : int64
+val default_max_depth : int
 
 module Random : sig
   type t
@@ -47,8 +48,9 @@ type prepared_spec = private {
 
 (** Collect some bindings, variables and complete row lacks sets once, in
     source/type traversal order. The caller must check the core first.
-    Recipe draws and law subjects raise Unsupported_spec_execution until
-    catalogue execution is implemented. *)
+    This generator preparation helper accepts only function-free some
+    requests. Recipe requests and law subjects need a matched plan and
+    raise Invalid_argument here; use [file] or [source] to execute them. *)
 val prepare_spec : index:int -> Core.spec -> prepared_spec
 
 module Generator : sig
@@ -101,9 +103,9 @@ type failure = {
   problem : problem;
 }
 
-type outcome = Passed | Failed of failure
+type batch_outcome = Passed | Failed of failure
 
-type spec_result = {
+type batch_result = {
   (** Retains the title, position and variable display names for reports. *)
   spec : Core.spec;
   case_count : int;
@@ -111,41 +113,22 @@ type spec_result = {
   attempted_cases : int;
   (** Cases whose entries all succeeded, excluding an unsuccessful attempt. *)
   completed_cases : int;
-  outcome : outcome;
+  outcome : batch_outcome;
 }
-
-type result = {
-  (** The master replay seed, including for files with no specs. *)
-  seed : int64;
-  specs : spec_result list;
-}
-
-(** Initialize a checked file once, then run its specs in source order with
-    fresh local slots and generation contexts per case. Stop a spec at its
-    first problem and continue with the next spec. File initialization errors
-    propagate as Diagnostic.Error; case diagnostics become Runtime_error.
-    Internal invariant failures and other host exceptions propagate. *)
-val file : ?seed:int64 -> Core.file -> result
-
-type source_result = {
-  run : result;
-  warnings : Diagnostic.warning list;
-}
-
-(** Parse and lower once, check the retained core, then run it. Warnings
-    appear once, in lowering/checking order. [on_warnings] is called once
-    after successful checking, before file initialization, so callers can
-    display warnings even if initialization raises. It defaults to no I/O.
-    Source and file initialization errors propagate as Diagnostic.Error. *)
-val source :
-  ?seed:int64 -> ?on_warnings:(Diagnostic.warning list -> unit) ->
-  Lexing.lexbuf -> source_result
 
 module Rounds : sig
+  (** First observed exclusion per binding and reason in an instantiation. *)
+  type exclusion = {
+    binding : Core.var;
+    ty : Scheme.ty;
+    reason : Recipe.exclusion;
+    case_number : int;
+  }
   type execution = {
     checked : Spec.checked;
     plan : Recipe.plan;
-    result : spec_result;
+    result : batch_result;
+    excluded : exclusion list;
   }
   type round = {
     number : int;
@@ -167,95 +150,101 @@ module Rounds : sig
       fixed draws for its whole quota and laws first within each snapshot.
       Commit whole successful batches at round end, reconsider deferred
       admissions after depth improvements, and stop at the admission fixed
-      point. [max_depth] is explicit and nonnegative; CLI defaults come later.
+      point. [max_depth] is explicit and nonnegative.
 
       This result is an admission history, NOT an overall passing test run.
-      Use [Catalogue.file] for final law coverage and overall outcomes. *)
+      Use [Run.file] for final law coverage and overall outcomes. *)
   val file : ?seed:int64 -> max_depth:int -> Core.file -> Spec.checked list -> result
 end
 
-module Catalogue : sig
-  type outcome = Pass | Fail | Inconclusive
-  type subject = { request : Spec.request; recipes : Recipe.id list }
-  type obligation = {
-    subjects : Recipe.draw list;
-    (** Complete instantiations with this fixed subject tuple, or why none
-        exists. Auxiliary requests and generation cannot erase the tuple. *)
-    plans : Recipe.plans;
-    executions : Rounds.execution list;
-  }
-  type coverage = {
-    subjects : subject list;
-    obligations : obligation list;
-    (** Individually applicable subjects with no compatible subject tuple. *)
-    unmatched : Recipe.draw list;
-    (** True exactly when ALL subject sets are empty. *)
-    vacuous : bool;
-  }
-  type assumption = { recipe : Recipe.id; law : int }
-  type spec_result = {
-    checked : Spec.checked;
-    executions : Rounds.execution list;
-    plans : Recipe.plans;
-    missing : Recipe.plan list;
-    coverage : coverage option;
-    (** Drawn entries with incomplete law coverage, for provenance reports.
-        [law] is the checked spec's index. Does not change a successful
-        consumer's own outcome; incomplete laws affect the whole run. *)
-    assumptions : assumption list;
-    outcome : outcome;
-  }
-  type result = {
-    admission : Rounds.result;
-    final_executions : Rounds.execution list;
-    specs : spec_result list;
-    warnings : Diagnostic.warning list;
-    outcome : outcome;
-  }
+type outcome = Pass | Fail | Inconclusive
+type subject = { request : Spec.request; recipes : Recipe.id list }
+type obligation = {
+  subjects : Recipe.draw list;
+  (** Complete instantiations with this fixed subject tuple, or why none
+      exists. Auxiliary requests and generation cannot erase the tuple. *)
+  plans : Recipe.plans;
+  executions : Rounds.execution list;
+}
+type coverage = {
+  subjects : subject list;
+  obligations : obligation list;
+  (** Individually applicable subjects with no compatible subject tuple. *)
+  unmatched : Recipe.draw list;
+  (** True exactly when ALL subject sets are empty. *)
+  vacuous : bool;
+}
+type assumption = { recipe : Recipe.id; law : int }
+type spec_result = {
+  checked : Spec.checked;
+  executions : Rounds.execution list;
+  plans : Recipe.plans;
+  missing : Recipe.plan list;
+  coverage : coverage option;
+  (** Drawn entries with incomplete law coverage, for provenance reports.
+      [law] is the checked spec's index. Does not change a successful
+      consumer's own outcome; incomplete laws affect the whole run. *)
+  assumptions : assumption list;
+  outcome : outcome;
+}
+type result = {
+  admission : Rounds.result;
+  final_executions : Rounds.execution list;
+  specs : spec_result list;
+  warnings : Diagnostic.warning list;
+  outcome : outcome;
+}
 
-  (** Complete recipe-aware execution. Proven grounding gaps in ordinary
-      specs raise Ungrounded_recipe before initialization. Law gaps are
-      assessed against the final catalogue: no subjects is vacuous with a
-      warning; any unchecked subject or tuple is inconclusive. Every full
-      instantiation must run, including all compatible auxiliary choices.
+(** Complete recipe-aware execution. Proven grounding gaps in ordinary
+    specs raise Ungrounded_recipe before initialization. Law gaps are
+    assessed against the final catalogue: no subjects is vacuous with a
+    warning; any unchecked subject or tuple is inconclusive. Every full
+    instantiation must run, including all compatible auxiliary choices.
 
-      A final law pass executes outstanding work without staging/admission.
-      Failed executions take precedence over incomplete coverage; recipes
-      and successful independent batches remain admitted. [max_depth] is
-      explicit; CLI defaults, reports and exit codes belong to 11f. *)
-  val file : ?seed:int64 -> max_depth:int -> Core.file -> Spec.checked list -> result
+    A final law pass executes outstanding work without staging/admission.
+    Failed executions take precedence over incomplete coverage; recipes
+    and successful independent batches remain admitted. [max_depth] defaults
+    to [default_max_depth] (3), and must be nonnegative. The checked metadata
+    must match [core]; invalid arguments raise Invalid_argument before
+    initialization. File initialization errors propagate as Diagnostic.Error;
+    case diagnostics become Runtime_error. Unexpected host exceptions
+    propagate. *)
+val file : ?seed:int64 -> ?max_depth:int -> Core.file -> Spec.checked list -> result
 
-  (** Final-pass kernel for an existing initialized execution context.
-      Reuse the run's namespace allocator. [previous] includes successful
-      and failed executions; neither is repeated. Returns only newly run
-      laws, without staging any values or changing the supplied catalogue. *)
-  val final_pass :
-    seed:int64 -> catalogue:Recipe.t -> previous:Rounds.execution list ->
-    namespaces:Generator.namespaces -> Eval.program -> Eval.Env.t ->
-    Spec.checked list -> Rounds.execution list
+(** Final-pass kernel for an existing initialized execution context.
+    Reuse the run's namespace allocator. [previous] includes successful
+    and failed executions; neither is repeated. Returns only newly run
+    laws, without staging any values or changing the supplied catalogue. *)
+val final_pass :
+  seed:int64 -> catalogue:Recipe.t -> previous:Rounds.execution list ->
+  namespaces:Generator.namespaces -> Eval.program -> Eval.Env.t ->
+  Spec.checked list -> Rounds.execution list
 
-  type source_result = { run : result; warnings : Diagnostic.warning list }
+type source_result = { run : result; warnings : Diagnostic.warning list }
 
-  (** Parse/lower/check and execute once. The combined warnings include
-      vacuous laws after admission. The legacy source/CLI entry point keeps
-      its gate until the new report and exit-status integration in 11f. *)
-  val source : ?seed:int64 -> max_depth:int -> Lexing.lexbuf -> source_result
-end
+(** Parse/lower/check and execute once. [on_warnings] receives checking
+    warnings before initialization, then runtime warnings if there are any.
+    The returned warnings combine both in that order. Defaults to no I/O. *)
+val source :
+  ?seed:int64 -> ?max_depth:int -> ?on_warnings:(Diagnostic.warning list -> unit) ->
+  Lexing.lexbuf -> source_result
 
 module Report : sig
   (** Render generated data as Duetto expressions. Non-integral numbers use
       exact parenthesized division expressions; strings use Duetto escapes.
       Opaque tokens use diagnostic notation, not source syntax, with generic
       pool names in first-occurrence order and one-based member numbers.
-      Function values are internal invariant failures. *)
+      Function values render as <function>, diagnostic notation rather than
+      source syntax; recipe inputs are identified by their catalogue IDs. *)
   val value : Eval.value -> string
 
   (** Like [value], sharing opaque names across this ordered list. *)
   val values : Eval.value list -> string list
 
-  (** Pure, newline-terminated report: seed, one summary per spec and first
-      problem details with the input prefix. Opaque names are shared within
-      each failing case, using source type-variable and row-field names
-      where available. Raw namespace numbers never appear in the report. *)
+  (** Pure, deterministic report. Recipe-free output preserves the original
+      seed, summaries and first-failure inputs. Recipe runs include the depth
+      limit, replay flags, all outcomes and coverage gaps, construction
+      provenance and consumers grouped under shared recipes. Failed laws
+      precede their consumers. Opaque names never expose raw namespaces. *)
   val to_string : result -> string
 end

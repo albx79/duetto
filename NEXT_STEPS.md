@@ -35,7 +35,7 @@ values.
 | 8 | The initialization-order check (`lib/init_order.ml`) | done |
 | 9 | Shared dependency analysis and the evaluator, with function identity (`lib/dependency.ml`, `lib/eval.ml`) | done |
 | 10 | Running specs: generators, reports, the `duetto-test` executable (`lib/run.ml`) | done |
-| 11 | Recipe catalogue and law specs | design draft below |
+| 11 | Recipe catalogue, law specs, provenance reports and CLI | done |
 
 Each sub-step is implemented, tested and reviewed before the next one starts.
 
@@ -1314,12 +1314,12 @@ Each sub-step is implemented, tested and reviewed before the next starts.
 
 ## Step 11: recipe catalogue and law specs
 
-**Design draft.** Value-plus-provenance storage, deduplication by concrete
+**Implemented through 11f.** Value-plus-provenance storage, deduplication by concrete
 type and value equality, admission per successful instantiation, and minimum
 depth across successful origins are confirmed, as are snapshot rounds and
 batch commits. Recipe enumeration, case quotas and the inconclusive outcome
-for incompatible law subjects are also confirmed. The remaining architecture
-and policies below are proposals for discussion before code is written. The
+for incompatible law subjects are also confirmed. The architecture and CLI
+policies below are confirmed and implemented. The
 language contract comes from `doc/SPEC.md`, sections 7.3 to 7.6 and 10;
 this plan must not silently change those rules.
 
@@ -1436,9 +1436,8 @@ function types by inspecting runtime closures.
 
 Lowering now preserves resolved law marks alongside the display title and
 validates alias/subject correspondence. Function-carrying `some` and `every`
-are accepted for checking; the runner explicitly rejects their execution
-before file initialization or any spec runs, pending the catalogue and
-complete scheduling support. This sub-step does not settle vacuity.
+are accepted for checking. The temporary execution gate introduced in 11a
+was removed in 11f after complete catalogue scheduling and coverage landed.
 
 **11b is implemented in a dedicated `Recipe` module.** It stores immutable
 values with canonical concrete types, stable catalogue IDs and structured
@@ -1458,11 +1457,11 @@ The storage API takes instantiated types from its caller. Converting checked
 types and finding compatible substitutions belongs to 11c; it does not
 guess types from runtime values. Matching and admission live in `Recipe`;
 scheduling, case execution and reporting stay in `Run`. Complete source
-execution is available through `Run.Catalogue.source` (11e); the legacy
-source/CLI entry point keeps its gate until 11f's reporting integration.
+execution is available through `Run.source`; 11f promotes the catalogue
+runner to the primary API and removes the separate recipe-free runner.
 
 **11c is implemented (confirmed design below).** Matching and concrete
-instantiation live in `Recipe`; the source runner keeps its gate.
+instantiation live in `Recipe`. Its temporary source gate was removed in 11f.
 
 1. **Compatibility.** An entry of concrete type E serves a request of type
    T when their structures agree, with records exact unless T has a row
@@ -1550,8 +1549,8 @@ variables to requests, is the separate conservative relation in 11d.
   lineage. Empty instantiations preserve step 10's streams exactly.
 - The kernel returns catalogue snapshots, executions, admission changes,
   deferred candidates and grounding facts, **not an overall passing test
-  result**. `Run.file`, `Run.source` and the CLI retain the execution gate.
-  `max_depth` is required and nonnegative; its CLI default is still open.
+  result**. The kernel requires a nonnegative `max_depth`; the complete
+  runner and CLI added in 11f default it to 3.
 
 Validation: 27 new tests cover grounding gaps/cycles and conservative
 polymorphism, rows, snapshots, complete combinations, failed batches,
@@ -1575,7 +1574,8 @@ and reports are checked for compatibility. `dune test`, `dune build`,
   positive `Never` are retained for later anchoring. `Recipe.plan ~fixed`
   then finds all complete instantiations of each tuple, or retains why none
   exists. Source-order matching and the 11c compatibility rules are unchanged.
-- `Run.Catalogue.file` and `.source` provide complete structured execution.
+- Complete structured execution, originally `Run.Catalogue.file` and
+  `.source`, is now the primary `Run.file` / `Run.source` API (11f).
   They run admission rounds, finish outstanding laws against the final
   snapshot without staging or admitting values, then assess coverage.
   Successful and failed completed instantiations are never repeated.
@@ -1602,8 +1602,7 @@ and reports are checked for compatibility. `dune test`, `dune build`,
   to runtime; `Check.file` remains the type/initialization-order checker.
 - `Diagnostic.Vacuous_law` supplies the runtime warning. The new source API
   returns lowering/checking warnings followed by vacuity warnings. Depth
-  remains an explicit nonnegative argument. The legacy `Run.file` /
-  `Run.source`, CLI reports and exit codes remain unchanged pending 11f.
+  was explicit in 11e; 11f adds the shared default, reports and CLI statuses.
 
 Validation: 30 new catalogue execution tests and one additional matching
 test cover full and partial coverage, missing partners and auxiliaries,
@@ -1612,17 +1611,56 @@ assumptions, preparation errors, depth boundaries, final-pass non-admission
 and replay. `dune test`, `dune build`, `git diff --check` and the invoice CLI
 example pass.
 
-The catalogue should retain structured provenance independent of report
-formatting. The future UI can navigate that data; building the UI or an
-event-stream API is not a prerequisite for this step.
+**11f is implemented (API and CLI policies confirmed).**
 
-### Policies to settle before their implementation
+- `Run.file` and `Run.source` use complete catalogue execution. The separate
+  recipe-free runner and the `Run.Catalogue` wrapper are removed; batch
+  results are `Run.batch_result`, distinct from complete spec/run outcomes.
+  `Run.file` takes the core and its final `Check.file` spec metadata;
+  `Run.source` parses, lowers and checks once. There is no compatibility API.
+- `Run.Report` consumes the structured result. Failed laws precede
+  consumers; each recipe groups its producer bindings, cases, construction
+  inputs, concrete assignments, dependency IDs and consuming executions.
+  Shared failing values and mixed pass/fail instantiations are identified.
+  Graph edges are printed as IDs, so self-rebinding origins cannot recurse.
+  Origins sharing a producer/binding/instantiation are summarized with the
+  first case's inputs and the number of additional cases; every origin
+  remains in the catalogue independently of formatting.
+- Incomplete reports retain subject types, shared type/row arguments,
+  unmatched subjects, unavailable auxiliaries, substitution-created draws,
+  uninhabited inputs and unchecked-consumer assumptions. Vacuous laws say
+  they checked nothing. Failed batches, ineligible fixtures/opaque captures
+  and depth-deferred constructions are reported separately. Rounds retain
+  the first exclusion per function-carrying binding and reason, with its
+  case and type; `Recipe.constructions` exposes deferred origins for reports.
+- The CLI and complete library runner default `max_depth` to **3**, with
+  `--max-depth` accepting a nonnegative decimal integer. Exit codes are
+  **0** pass, **1** failure/error, **2** invalid arguments and **3**
+  inconclusive. Failure retains precedence over coverage gaps. Each flag
+  may appear once; invalid arguments are rejected before opening input.
+- Reports print the seed and, for recipe runs, depth and replay flags.
+  Replay requires the same source, seed and depth; IDs belong to that
+  catalogue lineage. Recipe-free reports, generator vectors and invoice
+  quotas are unchanged. Checking warnings are delivered before initialization;
+  runtime warnings follow once after execution.
+- `examples/ordering.duetto` is the complete acceptance example. Two
+  production implementations pass their construction examples, but one
+  violates a generic reflexivity law and a consumer check. Reports link
+  both failures to its producer case. Changing its marked branch makes the
+  run pass. Tests also distinguish absent/failed producers, ungrounded
+  cycles, fixtures, incomplete coverage and vacuous laws.
 
-1. **CLI limits and statuses (11f).** Define the depth default/configuration
-   and an explicit CLI status for inconclusive runs. Keep invalid arguments
-   distinct. Outcome precedence, vacuity and grounding treatment are settled
-   above. Consumer caps can wait; any later cap must preserve complete law
-   obligations.
+Validation: 17 report tests and expanded CLI tests cover provenance,
+replay, all outcomes, depth configuration, warning delivery and the complete
+acceptance example. The full suite, `dune build`, `git diff --check` and
+invoice execution pass. Building a UI or event-stream API remains separate
+work; provenance is retained independently of the text report.
+
+### Confirmed CLI policy (11f)
+
+Depth defaults to 3 and is configurable with `--max-depth`. Inconclusive
+runs exit 3; invalid arguments remain exit 2. Consumer caps remain deferred;
+any later cap must preserve complete law obligations.
 
 ### Scheduling implementation details (implemented in 11d)
 
@@ -1649,7 +1687,7 @@ partial source semantics or report incomplete law coverage as a pass.
 | 11c — done | Structural recipe compatibility and concrete instantiation | label and `Never` inclusion; variance; shared type/row substitutions and lacks constraints; whole-value draws; all recipe entries and compatible combinations; opaque versus anchored inputs; one/100 case quotas after substitution |
 | 11d — done | Conservative grounding and deterministic snapshot rounds with batch commits and depth limits | missing producers; grounded and ungrounded cycles; snapshot isolation; new recipes of an existing type; no duplicate work; minimum depth across origins; shallower origins unlock admissions; depth-boundary behavior; stable streams and replay |
 | 11e — done | Complete law obligations and structured pass/fail/inconclusive results | all subjects and compatible combinations; incompatible subject combinations are inconclusive; structural aliases; narrower result types; failed laws do not revoke recipes; vacuity only with no subjects at all; final pass admits nothing |
-| 11f | Provenance-aware reports, CLI integration, examples and documentation | producer-to-consumer failure links; replay information; outcome exit codes; complete acceptance example; existing invoice and full suite |
+| 11f — done | Provenance-aware reports, CLI integration, examples and documentation | producer-to-consumer failure links; replay information; outcome exit codes; complete acceptance example; existing invoice and full suite |
 
 ### First complete acceptance example
 

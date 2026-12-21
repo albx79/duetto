@@ -1,5 +1,5 @@
 (** Catalogue storage, matching, depth-limited admission, law applicability
-    and conservative grounding. Complete execution lives in Run.Catalogue. *)
+    and conservative grounding. Complete execution lives in Run. *)
 
 module Type : sig
   (** A concrete expanded type, canonicalized for exact structural identity.
@@ -81,6 +81,11 @@ val origin_depth : t -> origin -> int
 
 type batch
 type successful_batch
+
+(** Candidate types and construction origins, without exposing stored values.
+    In a deferred batch these are the candidates still outside the limit. *)
+val constructions : successful_batch -> (Type.t * origin) list
+
 type unfinished = Failed | Incomplete of { completed : int; required : int }
 
 (** One compatible combination of entries for a spec's draws. *)
@@ -216,6 +221,6 @@ module Grounding : sig
       it never treats bounded runtime exploration as an impossibility proof.
       Eligibility and success are decided at runtime. Dynamic draws can add
       runtime requirements. Reports facts without deciding law exemptions
-      or emitting diagnostics; Run.Catalogue applies the outcome policy. *)
+      or emitting diagnostics; Run applies the outcome policy. *)
   val analyze : Spec.checked list -> result
 end

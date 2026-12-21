@@ -42,9 +42,8 @@ For a longer example, with specs and implementations side by side, see
 
 ## Status
 
-The parser is complete for the syntax in the design draft. The evaluator in
-`bin/main.ml` is a toy that runs a few literal expressions, and will be
-replaced. The checker validates initialization order, then implements the
+The parser is complete for the syntax in the design draft. The checker
+validates initialization order, then implements the
 formal core's typing rules: it extracts every field's signature from the
 specs, re-checks the specs against the signatures, and checks the
 implementations, with `duetto-check` as its command. The library's core
@@ -87,7 +86,6 @@ Install [opam](https://opam.ocaml.org/doc/Install.html), then run the same
 ```sh
 dune build                        # build the library and the executables
 dune test                         # run all the tests
-dune exec duetto < file.duetto    # parse a file and run the toy evaluator
 dune exec duetto-check -- file.duetto   # type-check a file
 dune exec duetto-test -- file.duetto    # check and run every spec
 dune exec duetto-test -- --seed -42 file.duetto   # replay with an explicit seed
@@ -99,23 +97,74 @@ and any warnings, or the first error, with exit code 1. It also reads
 standard input, as in `dune exec duetto-check < file.duetto`. Try it on
 [`examples/invoice.duetto`](examples/invoice.duetto).
 
-`duetto-test [--seed <signed-64-bit-decimal>] [file.duetto]` checks the
-source, initializes the file once, and runs its specs in source order. It
-also reads stdin, as in `dune exec duetto-test < file.duetto`. Specs with
-`some` run 100 cases; other specs run once. The first failed ensure,
-generation error or runtime error stops that spec, and later specs still
-run. Reports include the seed (default `0`), positions, case counts and
-the generated inputs preceding a failure. Reusing the seed with the same
-source replays the generated cases. Concrete inputs print as Duetto
-expressions; opaque tokens use diagnostic notation such as `<?A:1>`.
+`duetto-test [--seed <signed-64-bit-decimal>] [--max-depth <nonnegative-integer>]
+[file.duetto]` checks the source, initializes the file once, and runs all
+compatible spec instantiations in deterministic catalogue rounds, with laws
+first. It also reads stdin. Each instantiation holds its recipe draws fixed;
+it runs 100 cases when it synthesizes any inputs and one case otherwise.
+The first failed ensure, generation error or runtime error stops that batch.
+Independent instantiations still run and successful batches can add recipes.
+
+The seed defaults to `0`. The maximum recipe depth defaults to `3`:
+constructions without recipe inputs have depth zero; other constructions
+have one plus their deepest input's depth. `--max-depth 0` admits only base
+constructions. A higher limit can enable more consumers and law obligations.
+All admitted subjects and compatible law combinations are checked, including
+outstanding laws in a final pass that admits nothing.
+
+Reports include positions, case counts and generated failure inputs.
+Recipe reports also identify concrete type/row assignments, recipe IDs,
+producer bindings and cases, construction inputs and dependencies. Failed
+laws appear first, and recipes group links to the specs that used them.
+Repeated construction origins from the same binding and instantiation are
+summarized with their first case's inputs; the structured result retains
+every origin. Replay with **the same source, seed and depth limit** to
+reconstruct the catalogue and generated cases. Recipe IDs belong to that
+run's catalogue, not to other sources or limits. Concrete inputs print as
+Duetto expressions; opaque tokens use notation such as `<?A:1>`.
 
 Spec reports go to stdout; warnings and source/file errors go to stderr.
-The exit code is `0` when all specs pass (including a file with no specs),
-`1` for failed/error specs or source/file errors, and `2` for invalid
-arguments. Seeds must fit a signed 64-bit integer and use decimal digits
-with an optional sign; hexadecimal and underscores are rejected. Give
-`--seed` at most once, before or after the file; `--` ends option parsing.
-Try `dune exec duetto-test -- examples/invoice.duetto`.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Pass, including empty files and vacuous laws (which warn) |
+| `1` | A spec failed, or a source, grounding, file or execution error occurred |
+| `2` | Invalid command arguments |
+| `3` | Inconclusive: a consumer did not run or a non-vacuous law has unchecked obligations |
+
+A failure takes precedence over incomplete coverage, but reports retain the
+gaps. A law is vacuous only when **all** its marked subject sets are empty.
+A passing consumer can still be marked as assuming an unchecked recipe.
+Recipes are not revoked by a failed law. Missing producers and ungrounded
+cycles in ordinary specs are preparation errors; failed producers,
+ineligible fixtures and the depth limit can leave consumers without an
+admitted recipe during execution.
+
+Seeds must fit a signed 64-bit integer and use decimal digits with an
+optional sign. Depths use decimal digits only and must fit a nonnegative
+OCaml integer. Each flag may appear once, before or after the file; `--`
+ends option parsing. Hexadecimal and underscores are rejected.
+
+Try the passing [invoice example](examples/invoice.duetto), then the
+intentionally failing [Ordering example](examples/ordering.duetto):
+
+```sh
+dune exec duetto-test -- examples/invoice.duetto
+dune exec duetto-test -- --seed 0 --max-depth 3 examples/ordering.duetto
+```
+
+Both orderings pass their construction examples. One violates reflexivity
+at `'high`, failing a law and a consumer with the same recipe. Change the
+branch marked `BUG` from `'gt` to `'eq` to make the entire run pass.
+
+Library callers use `Run.source ?seed ?max_depth ?on_warnings lexbuf`, or
+`Run.file ?seed ?max_depth core checked.specs` with metadata from
+`Check.file core`. Both return complete outcomes: `Run.Pass`, `Run.Fail` or
+`Run.Inconclusive`. Per-instantiation results live under each spec's
+`executions`; admission history, seed, depth, catalogue and deferred
+constructions live under `admission`. `Run.Report.to_string` formats that
+result without I/O. The source warning callback receives checking warnings
+before initialization and runtime warnings afterward, when present.
 
 The OCaml tests use Alcotest, which is installed as a test-only dependency.
 Individual suites accept Alcotest commands such as `list` and `test`. For
@@ -149,8 +198,13 @@ The suites are in `test/`:
   concrete-expression round trips, complete hidden fields and stable opaque
   names. Source tests check warning order and diagnostic precedence.
 - `test_run_cli.ml` runs `duetto-test` as a subprocess, checking reports,
-  stdout/stderr separation, exit codes, decimal seed boundaries and replay,
-  stdin, file paths, diagnostics, warnings and the invoice example.
+  stdout/stderr separation, all four exit codes, seed and depth arguments,
+  replay, diagnostics, warnings, invoice and the Ordering acceptance example.
+- `test_report.ml` checks provenance and consumer links, coverage gaps,
+  shared type/row arguments, fixture exclusions, depth limits and replay.
+  It also checks that fixing the Ordering example makes it pass.
+- `test_catalogue.ml`, `test_rounds.ml` and `test_recipe.ml` check complete
+  law obligations, snapshot scheduling, grounding, admission and matching.
 - `test_usage.ml` checks usage types: freezing, defaulting empty lists to
   `Never`, and printing in the formal core's notation.
 - `test_spec.ml` checks spec elaboration against the usage column of the
@@ -217,12 +271,11 @@ typed deduplication, construction provenance, compatible instantiations and
 depth-limited admission of complete passing batches (steps 11b–11d).
 Conservative grounding identifies missing producers and ungrounded cycles;
 `Run.Rounds` executes deterministic snapshot rounds, retains completed work
-and reconsiders deferred admissions when depths improve. `Run.Catalogue.source`
-adds complete law coverage and structured pass/fail/inconclusive outcomes
-(step 11e), with an explicit `max_depth` argument. Laws are vacuous, with a
-warning, only when all subject sets are empty; partial coverage is inconclusive.
-The legacy source runner and `duetto-test` keep their recipe execution gate
-until provenance reports and CLI integration in 11f.
+and reconsiders deferred admissions when depths improve. `Run.file` and
+`Run.source` provide complete law coverage and pass/fail/inconclusive outcomes.
+Laws are vacuous, with a warning, only when all subject sets are empty;
+partial coverage is inconclusive. Provenance reports, the CLI and the
+Ordering acceptance example complete step 11.
 Later work includes shrinking, preconditions/discards and broader numeric
 domains. Language extensions include struct unions
 (formal core, section 9.3), whose cases U1 to U5 are already written down.

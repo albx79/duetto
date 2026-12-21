@@ -8,8 +8,8 @@
      in scope, so { x } finds an x outside the struct.
    - Type aliases are expanded (formal core, section 2.1), and a name that
      is not a type is reported (spec, section 4.7).
-   - Recipe requests and resolved law subjects extend the typing fragment;
-     their execution remains gated by the runner. Other unsupported syntax
+   - Recipe requests and resolved law subjects extend the typing fragment.
+     Other unsupported syntax
      is rejected here, so the type checker never meets it. *)
 
 module A = Ast.Located

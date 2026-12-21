@@ -75,10 +75,11 @@
 (test
  (name test_run_cli)
  (modules test_run_cli)
- (deps ../examples/invoice.duetto)
+ (deps ../examples/invoice.duetto ../examples/ordering.duetto)
  (action
   (run %{test} --command %{exe:../bin/test.exe}
-   --invoice %{dep:../examples/invoice.duetto}))
+   --invoice %{dep:../examples/invoice.duetto}
+   --ordering %{dep:../examples/ordering.duetto}))
  (libraries alcotest unix))
 
 (test
@@ -135,6 +136,13 @@
  (name test_catalogue)
  (modules test_catalogue)
  (libraries duetto alcotest))
+
+(test
+ (name test_report)
+ (modules test_report)
+ (deps ../examples/ordering.duetto)
+ (action (run %{test} --fixtures %{deps}))
+ (libraries duetto alcotest test_support))
 
 ; Every example must parse and lower without warnings; as for test_parser,
 ; the files are passed as arguments.

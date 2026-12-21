@@ -243,10 +243,6 @@ type error =
       message: string;
       position: position;
     }
-  | Unsupported_spec_execution of {
-      feature: string;
-      position: position;
-    }
   | Ungrounded_recipe of {
       spec_title: string;
       ty: string;
@@ -645,10 +641,6 @@ let string_of_error = function
 
   | Invalid_law { message; position } ->
       Printf.sprintf "Invalid law at %s: %s" (string_of_position position) message
-
-  | Unsupported_spec_execution { feature; position } ->
-      Printf.sprintf "%s, at %s, is not supported by the spec runner yet"
-        feature (string_of_position position)
 
   | Ungrounded_recipe { spec_title; ty; position; producers } ->
       Printf.sprintf "Spec '%s' at %s has no grounded recipe for %s%s"

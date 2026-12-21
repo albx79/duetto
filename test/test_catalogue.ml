@@ -1,5 +1,5 @@
 open Duetto
-module C = Run.Catalogue
+module C = Run
 
 let test name f = Alcotest.test_case name `Quick f
 let equal name expected actual = Alcotest.(check bool) name true (expected = actual)

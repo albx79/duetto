@@ -6,7 +6,7 @@
    - operators are calls of built-ins (formal core, section 2.2);
    - type aliases are expanded, so requests use Scheme types;
    - law marks retain their resolved declarations alongside those types.
-   Recipe and law execution is gated separately by the runner. *)
+   The runner matches requests against the recipe catalogue. *)
 
 type location = Ast.location
 

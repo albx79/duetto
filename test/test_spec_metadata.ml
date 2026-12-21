@@ -163,18 +163,19 @@ spec `F` agrees with `F` {
       (function Diagnostic.Type_mismatch _ -> true | _ -> false);
   ];
   "execution boundary", [
-    test "runner refuses recipes before file initialization or any spec" (fun () ->
-      List.iter (fun body ->
-        let src = "bad = 1 / 0, spec earlier { ensure 'true }, " ^ body in
-        let core = lower src in
-        ignore (Check.file core);
-        List.iter (fun run -> match run () with
-          | () -> Alcotest.fail "runner accepted unavailable execution"
-          | exception Diagnostic.Error (Diagnostic.Unsupported_spec_execution _) -> ()
-          | exception Diagnostic.Error e -> Alcotest.fail (Diagnostic.string_of_error e))
-          [ (fun () -> ignore (Run.file core));
-            (fun () -> ignore (Run.source (Lexing.from_string src))) ])
-        [ "spec recipe { f = some((Num) -> Num) }";
-          "F: (Num) -> Num, spec `F` law { f = every(F) }" ]);
+    test "ordinary missing recipes are rejected by grounding" (fun () ->
+      let src = "spec recipe { f = some((Num) -> Num) }" in
+      let core = lower src in
+      let checked = Check.file core in
+      List.iter (fun run -> match run () with
+        | () -> Alcotest.fail "runner accepted an ungrounded request"
+        | exception Diagnostic.Error (Diagnostic.Ungrounded_recipe _) -> ())
+        [ (fun () -> ignore (Run.file core checked.specs));
+          (fun () -> ignore (Run.source (Lexing.from_string src))) ]);
+    test "laws without subjects execute as vacuous" (fun () ->
+      let result = Run.source (Lexing.from_string
+        "F: (Num) -> Num, spec `F` law { f = every(F) }") in
+      Alcotest.(check bool) "pass" true (result.run.outcome = Run.Pass);
+      Alcotest.(check int) "vacuity warning" 1 (List.length result.warnings));
   ];
 ]

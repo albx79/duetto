@@ -60,7 +60,7 @@ let check_code code output =
 
 let check_silent_stderr output = Alcotest.(check string) "stderr" "" output.stderr
 
-let tests command invoice =
+let tests command invoice ordering =
   let run = invoke command in
   [
     ("reports",
@@ -146,7 +146,7 @@ PASS spec "later" at <stdin>:5:1 (1 case)
            check_code 2 output;
            Alcotest.(check string) "no report" "" output.stdout;
            check_contains "Error: " output.stderr;
-           check_contains "usage: duetto-test [--seed <signed-64-bit-decimal>] [file.duetto]" output.stderr;
+           check_contains "usage: duetto-test [--seed <signed-64-bit-decimal>] [--max-depth <nonnegative-integer>] [file.duetto]" output.stderr;
            check_absent "Fatal error" output.stderr)
            ([ [ "--seed" ]; [ "--unknown" ]; [ "one.duetto"; "two.duetto" ];
               [ "--seed"; "1"; "--seed"; "2" ]; [ "--"; "one.duetto"; "two.duetto" ] ]
@@ -184,17 +184,21 @@ Warning: The case at <stdin>:7:15 has a branch for 'c, which never reaches it
              "spec broken { ensure missing }", "Unknown name 'missing'";
              "spec broken { ensure 1 }", "has type Num";
              "read = () -> late, early = read(), late = 1", "used before it is initialized" ]);
-       test "recipe and law execution cannot report a partial pass" (fun () ->
-         List.iter (fun (body, feature) ->
-           let output = run ~input:("spec earlier { ensure 'true },\n" ^ body) [] in
+       test "missing recipes and cycles are grounding errors; empty laws are vacuous" (fun () ->
+         List.iter (fun (body, reason) ->
+           let output = run ~input:body [] in
            check_code 1 output;
            Alcotest.(check string) "no report" "" output.stdout;
-           check_contains feature output.stderr;
-           check_contains "<stdin>:2:" output.stderr;
-           check_contains "not supported by the spec runner yet" output.stderr;
+           check_contains reason output.stderr;
            check_absent "Fatal error" output.stderr)
-           [ "spec recipe { f = some((Num) -> Num) }", "Recipe draws";
-             "F: (Num) -> Num, spec `F` law { f = every(F) }", "Law subjects" ]);
+           [ "spec missing { f = some((Num) -> Num) }", "no potential producer";
+             "spec cycle { f = some((Num) -> Num), copied = f }", "ungrounded producers" ];
+         let output = run ~input:"F: (Num) -> Num, spec `F` law { f = every(F) }" [] in
+         check_code 0 output;
+         check_contains "VACUOUS" output.stdout;
+         check_contains "Outcome: PASS" output.stdout;
+         check_contains "Warning:" output.stderr;
+         check_contains "checked nothing" output.stderr);
        test "file diagnostics retain the path" (fun () ->
          with_file "spec broken { ensure missing }" (fun path ->
            let output = run [ path ] in
@@ -238,6 +242,84 @@ Warning: The case at <stdin>:7:15 has a branch for 'c, which never reaches it
          check_contains "ran out of stack" output.stderr;
          check_absent "Fatal error" output.stderr);
      ]);
+    ("catalogue CLI",
+     [
+       test "Ordering acceptance fails with provenance, then passes when corrected" (fun () ->
+         let output = run ["--seed"; "0"; "--max-depth"; "3"; ordering] in
+         check_code 1 output;
+         check_silent_stderr output;
+         List.iter (fun fragment -> check_contains fragment output.stdout)
+           [ "FAIL spec \"`Ordering` is reflexive\""; "PASS spec \"nearby construction\"";
+             "from spec \"nearby construction\""; "binding ordering"; "case 1";
+             "used by spec \"equal tiers compare equal\""; "shares this value with the failed law" ];
+         let replay = run [ordering] in
+         Alcotest.(check string) "default settings replay" output.stdout replay.stdout;
+         let fixed = read ordering |> String.split_on_char '\n' |> List.map (fun line ->
+           if contains line "# BUG" then "    'high -> case b { 'low -> 'gt, 'high -> 'eq },"
+           else line) |> String.concat "\n" in
+         with_file fixed (fun path ->
+           let output = run [path] in
+           check_code 0 output;
+           check_silent_stderr output;
+           check_contains "Outcome: PASS" output.stdout;
+           check_absent "FAIL" output.stdout));
+       test "invalid depths exit 2 before opening the input" (fun () ->
+         List.iter (fun args ->
+           let output = run ~input:"invalid!" (args @ ["missing.duetto"]) in
+           check_code 2 output;
+           Alcotest.(check string) "no report" "" output.stdout;
+           check_contains "Error:" output.stderr;
+           check_contains "usage:" output.stderr)
+           ([ ["--max-depth"]; ["--max-depth"; "1"; "--max-depth"; "2"] ] @
+            List.map (fun value -> ["--max-depth"; value])
+              [""; "-1"; "+1"; " 1"; "1 "; "0x10"; "1_0"; "1.5"; "999999999999999999999999999"]));
+       test "depth controls admission; replay retains the explicit limit" (fun () ->
+         let source = {|F(A): (A) -> A, G(A): { run: (A) -> A }, id: x -> x + 0,
+spec seed { f = id, ensure f(0) == 0 },
+spec wrap { f = some(F(Num)), box = { run: f } },
+spec use { box = some(G(Num)), ensure box.run(2) == 2 }|} in
+         with_file source (fun path ->
+           let limited = run [path; "--seed"; "-42"; "--max-depth"; "0"] in
+           check_code 3 limited;
+           check_silent_stderr limited;
+           check_contains "needs depth 1 (limit 0)" limited.stdout;
+           check_contains "--seed -42 --max-depth 0" limited.stdout;
+           let replay = run ["--max-depth"; "0"; "--seed"; "-42"; "--"; path] in
+           Alcotest.(check string) "replay" limited.stdout replay.stdout;
+           let passing = run ["--max-depth"; "1"; path] in
+           check_code 0 passing;
+           check_contains "Outcome: PASS" passing.stdout;
+           let default = run [path] in
+           check_code 0 default;
+           check_contains "Max recipe depth: 3" default.stdout));
+       test "fixture-only production is inconclusive, distinct from failure and invalid arguments" (fun () ->
+         let output = run ~input:"spec fixture { f = x -> x + 1 }, spec use { f = some((Num) -> Num) }" [] in
+         check_code 3 output;
+         check_silent_stderr output;
+         check_contains "fixture reaches a spec function" output.stdout;
+         check_contains "Outcome: INCONCLUSIVE" output.stdout);
+       test "unchecked laws name their subjects and successful consumer assumptions" (fun () ->
+         let source = {|F(A): (A) -> A, G(A): { run: (A) -> A }, id: x -> x + 0,
+spec seed { f = id, ensure f(0) == 0 },
+spec use { f = some(F(Num)), ensure f(0) == 0 },
+spec `F` law { f = every(F(?A)), g = some(G(A)) }|} in
+         let output = run ~input:source [] in
+         check_code 3 output;
+         check_silent_stderr output;
+         check_contains "unchecked obligation: f = recipe #0" output.stdout;
+         check_contains "passed, assuming unchecked recipe #0" output.stdout;
+         let failed = run ~input:(source ^ ", spec failure { ensure 'false }") [] in
+         check_code 1 failed;
+         check_contains "INCONCLUSIVE spec" failed.stdout;
+         check_contains "Outcome: FAIL" failed.stdout);
+       test "runtime warnings follow checking warnings once" (fun () ->
+         let output = run ~input:"Duplicate = 'a | 'a, F: (Num) -> Num, spec `F` law { f = every(F) }" [] in
+         check_code 0 output;
+         let lines = String.split_on_char '\n' output.stderr |> List.filter ((<>) "") in
+         Alcotest.(check int) "two warnings" 2 (List.length lines);
+         check_contains "contains 'a more than once" (List.nth lines 0);
+         check_contains "checked nothing" (List.nth lines 1));
+     ]);
     ("invoice",
      [ test "every invoice spec passes with its expected quota" (fun () ->
          let output = run [ invoice ] in
@@ -257,8 +339,8 @@ Warning: The case at <stdin>:7:15 has a branch for 'c, which never reaches it
 
 let () =
   match Array.to_list Sys.argv with
-  | program :: "--command" :: command :: "--invoice" :: invoice :: args ->
-      Alcotest.run ~argv:(Array.of_list (program :: args)) "run CLI" (tests command invoice)
+  | program :: "--command" :: command :: "--invoice" :: invoice :: "--ordering" :: ordering :: args ->
+      Alcotest.run ~argv:(Array.of_list (program :: args)) "run CLI" (tests command invoice ordering)
   | _ ->
-      prerr_endline "usage: test_run_cli --command <duetto-test> --invoice <invoice.duetto> [Alcotest arguments]";
+      prerr_endline "usage: test_run_cli --command <duetto-test> --invoice <invoice.duetto> --ordering <ordering.duetto> [Alcotest arguments]";
       exit 2

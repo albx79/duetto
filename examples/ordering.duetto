@@ -1,0 +1,44 @@
+# Two production orderings over a small label set. Both pass their
+# construction examples, but nearby_compare violates reflexivity at 'high.
+# Run: dune exec duetto-test -- --seed 0 --max-depth 3 examples/ordering.duetto
+# Fix the marked branch below to 'eq; then every spec and law passes.
+#   ascending_compare : ('low | 'high, 'low | 'high) -> 'eq | 'lt | 'gt
+#   nearby_compare : ('low | 'high, 'low | 'high) -> 'eq | 'lt | 'gt
+
+Tier: 'low | 'high,
+Ordering(A): { compare: (A, A) -> 'lt | 'eq | 'gt },
+
+ascending_compare: (a, b) -> case a {
+    'low -> case b { 'low -> 'eq, 'high -> 'lt },
+    'high -> case b { 'low -> 'gt, 'high -> 'eq },
+},
+
+nearby_compare: (a, b) -> case a {
+    'low -> case b { 'low -> 'eq, 'high -> 'lt },
+    'high -> case b { 'low -> 'gt, 'high -> 'gt }, # BUG: equal high values need 'eq
+},
+
+spec ascending construction {
+    ordering = { compare: ascending_compare },
+    ensure ordering.compare('low, 'low) == 'eq,
+    ensure ordering.compare('low, 'high) == 'lt,
+    ensure ordering.compare('high, 'low) == 'gt,
+},
+
+spec nearby construction {
+    ordering = { compare: nearby_compare },
+    ensure ordering.compare('low, 'low) == 'eq,
+    ensure ordering.compare('low, 'high) == 'lt,
+    ensure ordering.compare('high, 'low) == 'gt,
+},
+
+spec equal tiers compare equal {
+    ordering = some(Ordering(Tier)),
+    ensure ordering.compare('high, 'high) == 'eq,
+},
+
+spec `Ordering` is reflexive {
+    ordering = every(Ordering(?A)),
+    x = some(A),
+    ensure ordering.compare(x, x) == 'eq,
+},
